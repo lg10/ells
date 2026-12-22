@@ -9,6 +9,16 @@ English summary lives in each GitHub Release note; this file is the full history
 发版流程：把下面的 `[未发布 / Unreleased]` 小节改名为 `[x.y.z] - 日期`，再打 tag。
 CI 的 release 作业会按 tag 从本文件截取对应小节，作为 GitHub Release 说明。
 
+## [0.3.3] - 2026-12-22
+
+### 新增
+- **临时直连 `ells temp`**：外层程序可以在本地终端直接执行
+  `ells temp --host H [--user U] [--port 22] [--label 名称] [-y]`，打开 TUI 直连指定主机。
+  主机只在内存里：不写入保险库、操作记录与会话日志，跳过主密码解锁与 `~/.ells` 启动杂务，
+  列表里的新增 / 编辑 / 删除 / 导入等写操作键被禁用；认证固定走 ssh-agent（先 `ssh-add`），
+  主机密钥仍照常校验并记入 `~/.ells/known_hosts`，`-y` / `ELLS_YES=1` 自动接受首次密钥，
+  密钥变更仍然拒绝。补全脚本与中英文帮助（`--help`）、README 同步更新。
+
 ## [0.3.2] - 2026-11-18
 
 ### 新增
