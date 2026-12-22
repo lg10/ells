@@ -373,4 +373,6 @@ pub static ENTRIES: &[(&str, &str)] = &[
     ("内置编辑器", "built-in editor"),
     ("原生（远端 vi）", "native (remote vi)"),
     ("本地程序", "local program"),
+    ("临时连接：不保存主机，仅走 ssh-agent", "Temporary connection: host is not saved, ssh-agent only"),
+    ("临时连接模式：不保存主机", "Temporary mode: hosts are not saved"),
 ];

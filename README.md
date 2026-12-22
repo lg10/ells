@@ -74,6 +74,7 @@ ells pulls it into one terminal: the vault holds credentials, SFTP moves files, 
 ### Scripts, safety & traceability
 
 - 🖧 **Headless CLI** — `list` / `exec` / `sftp` / `tunnel` / `export` / `completions` with a fixed exit-code contract (0 OK · 1 failure · 2 usage or safety gate · 124 timeout). Same vault as the TUI; no password or key material is ever printed.
+- 🧳 **Temporary connection (`ells temp`)** — an outer program can launch the UI straight to a host from the local terminal; the host lives in memory only (no vault, audit log or session logs), auth is ssh-agent only, and host keys are still verified.
 - 🔑 **Host-key TOFU** — first-seen keys are confirmed and recorded in `~/.ells/known_hosts` (OpenSSH format; existing `~/.ssh/known_hosts` entries are honoured). A changed key blocks the session; `-y` / `ELLS_YES=1` auto-accepts first-seen keys for scripts.
 - 📜 **Audit log & transcripts** — an append-only operation log (connects, transfers, tunnels, vault saves, master-password changes) and per-session transcripts in `~/.ells/logs`, both readable in-app.
 - 🪪 **Known-hosts panel** — see and forget entries in ells's own `known_hosts`; `~/.ssh/known_hosts` is displayed read-only and never modified.
@@ -189,6 +190,7 @@ The same vault, without starting the UI — for scripts, CI and troubleshooting:
 ```
 ells [ALIAS] [--dev] [-y] [--check-update]
 ells <subcommand> …    headless, for scripts and CI: list · exec · sftp · tunnel · export · completions
+ells temp --host H [--user U] [--port 22] [--label name] [-y]    temporary connection (UI; ssh-agent, nothing saved)
 ```
 
 | Subcommand | What it does |
@@ -208,6 +210,18 @@ TUI flags:
 - `--dev` — load plaintext hosts from `~/.ells/hosts.dev.toml` (development only, nothing is persisted).
 - `-y, --yes` — auto-accept and record a first-seen host key; key *changes* are still refused.
 - `--check-update` — print whether a newer release exists and exit — no download, no TUI.
+
+### Temporary connection (`ells temp`)
+
+An outer program can open the UI in the local terminal straight to one host without leaving a trace in the vault:
+
+```bash
+ells temp --host 10.0.0.5 --user root [--port 22] [--label name] [-y]
+```
+
+- The host lives in memory only: nothing is written to `vault.bin`, `audit.log` or session logs; master-password unlocking and `~/.ells` startup chores are skipped, and host-editing keys (add / edit / delete / import, etc.) are blocked in the list.
+- Authentication uses **ssh-agent only** (`ssh-add` first) — no password, private key or vault credentials.
+- Host keys are still verified and recorded in `~/.ells/known_hosts`; `-y` / `ELLS_YES=1` auto-accepts a first-seen key, while key changes are still refused.
 
 Environment: `ELLS_LOG=1` logs to stderr; `ELLS_ZMODEM_LOG=1` additionally writes sz/rz interception diagnostics to `~/.ells/zmodem.log`; `ELLS_YES=1` == `-y`; `ELLS_MASTER` feeds the master password to the headless subcommands (the first stdin line works too when you pipe); `ELLS_UPDATE_SOURCES` selects update sources (`github` or mirror prefixes, comma / semicolon separated); `ELLS_LANG=zh|en` overrides the UI language (the default follows the system).
 

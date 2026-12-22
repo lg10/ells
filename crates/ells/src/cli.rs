@@ -10,11 +10,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use clap::Subcommand;
+use clap::{Args, Subcommand};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use ells_core::vault;
 use ells_core::{
-    Host, HostKeyPolicy,
+    Auth, Host, HostKeyPolicy,
     audit::{self, AuditKind},
     ssh, sshconfig,
     tunnel::TunnelEvent,
@@ -96,11 +96,62 @@ pub enum Command {
         #[arg(long, short)]
         out: Option<PathBuf>,
     },
+    /// 临时直连主机（打开界面；只走 ssh-agent，不写入保险库）
+    Temp(TempArgs),
     /// 打印 shell 补全脚本：ells completions bash
     Completions {
         /// bash | zsh | fish
         shell: String,
     },
+}
+
+/// `ells temp`：用一份不落盘的主机信息直接打开界面连接，认证固定走 ssh-agent。
+#[derive(Args, Debug)]
+pub struct TempArgs {
+    /// 主机名或 IP
+    #[arg(long)]
+    pub host: String,
+    /// SSH 用户名（默认当前系统用户）
+    #[arg(long)]
+    pub user: Option<String>,
+    /// SSH 端口（默认 22）
+    #[arg(long, default_value_t = 22, value_parser = clap::value_parser!(u16).range(1..))]
+    pub port: u16,
+    /// 界面里显示的名称（默认 user@host）
+    #[arg(long)]
+    pub label: Option<String>,
+    /// 自动接受并记录首次见到的主机密钥（密钥变更仍会拒绝）
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+}
+
+impl TempArgs {
+    pub fn into_host(self) -> Host {
+        let user = self
+            .user
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(default_user);
+        let label = self
+            .label
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty());
+        Host {
+            alias: label.unwrap_or_else(|| format!("{user}@{}", self.host)),
+            hostname: self.host,
+            port: self.port,
+            user,
+            auth: Auth::Agent,
+            ..Default::default()
+        }
+    }
+}
+
+fn default_user() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_default()
 }
 
 #[derive(Subcommand, Debug)]
@@ -151,6 +202,7 @@ pub async fn dispatch(cmd: Command, dev: bool, yes: bool) -> Result<i32> {
         Command::Sftp { op, yes: overwrite } => sftp(op, overwrite, dev, yes).await,
         Command::Tunnel { alias, all } => tunnel(alias.as_deref(), all, dev, yes).await,
         Command::Export { out } => export(out, dev),
+        Command::Temp(_) => unreachable!("temp 子命令由 main 转进界面直连"),
         Command::Completions { shell } => completions(&shell),
     }
 }
@@ -593,10 +645,18 @@ fn export(out: Option<PathBuf>, dev: bool) -> Result<i32> {
 
 /// 补全脚本手写：不值得为它再拉一个 clap_complete 依赖。
 fn completions(shell: &str) -> Result<i32> {
-    const CMDS: &str = "list exec sftp tunnel export completions";
-    let text = match shell {
+    let Some(text) = completion_script(shell) else {
+        return usage(tf!("未知 shell：{shell}（可用：bash / zsh / fish）"));
+    };
+    print!("{text}");
+    Ok(EX_OK)
+}
+
+fn completion_script(shell: &str) -> Option<String> {
+    const CMDS: &str = "list temp exec sftp tunnel export completions";
+    Some(match shell {
         "bash" => format!(
-            "_ells_completer() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  COMPREPLY=( $(compgen -W \"list exec sftp tunnel export completions\" -- \"$cur\") )\n}}\ncomplete -F _ells_completer ells\ncomplete -F _ells_completer s\n"
+            "_ells_completer() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  COMPREPLY=( $(compgen -W \"{CMDS}\" -- \"$cur\") )\n}}\ncomplete -F _ells_completer ells\ncomplete -F _ells_completer s\n"
         ),
         "zsh" => format!(
             "#compdef ells s\n_ells() {{\n  local -a commands\n  commands=({CMDS})\n  _describe '{}' commands\n}}\ncompdef _ells ells\ncompdef _ells s\n",
@@ -605,10 +665,8 @@ fn completions(shell: &str) -> Result<i32> {
         "fish" => format!(
             "complete -c ells -f -a \"{CMDS}\"\ncomplete -c s -f -a \"{CMDS}\"\n"
         ),
-        other => return usage(tf!("未知 shell：{other}（可用：bash / zsh / fish）")),
-    };
-    print!("{text}");
-    Ok(EX_OK)
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -653,5 +711,48 @@ mod tests {
         let text = serde_json::to_string(&item).unwrap();
         assert!(!text.contains("hunter2"), "{text}");
         assert!(!text.contains("备注"), "{text}");
+    }
+
+    #[test]
+    fn temp_args_build_an_agent_only_host() {
+        let host = TempArgs {
+            host: "10.0.0.5".into(),
+            user: Some("root".into()),
+            port: 2222,
+            label: Some("prod".into()),
+            yes: false,
+        }
+        .into_host();
+        assert_eq!(host.alias, "prod");
+        assert_eq!(host.hostname, "10.0.0.5");
+        assert_eq!(host.user, "root");
+        assert_eq!(host.port, 2222);
+        assert!(matches!(host.auth, ells_core::Auth::Agent));
+        assert!(host.password.is_none());
+        assert!(host.jump.is_none());
+        assert!(host.forwards.is_empty());
+    }
+
+    #[test]
+    fn temp_args_default_label_is_user_at_host() {
+        let host = TempArgs {
+            host: "10.0.0.5".into(),
+            user: Some("alice".into()),
+            port: 22,
+            label: None,
+            yes: false,
+        }
+        .into_host();
+        assert_eq!(host.alias, "alice@10.0.0.5");
+        assert_eq!(host.port, 22);
+    }
+
+    #[test]
+    fn completions_include_temp() {
+        for shell in ["bash", "zsh", "fish"] {
+            let text = completion_script(shell).unwrap();
+            assert!(text.contains("temp"), "{shell}: {text}");
+        }
+        assert!(completion_script("nope").is_none());
     }
 }

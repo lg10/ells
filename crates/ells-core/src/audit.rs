@@ -12,8 +12,16 @@
 use ells_lang::t;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, FixedOffset, SecondsFormat, Utc};
+
+/// 临时连接模式：不落盘，也不碰审计日志。整个进程设置一次。
+static QUIET: AtomicBool = AtomicBool::new(false);
+
+pub fn set_quiet(quiet: bool) {
+    QUIET.store(quiet, Ordering::Relaxed);
+}
 
 /// 单条日志里自由文本的长度上限：够写清原因，又不至于让一行变成半份转储。
 const MAX_DETAIL: usize = 200;
@@ -75,8 +83,17 @@ pub fn audit_path() -> Option<PathBuf> {
 
 /// 记一条审计。写失败不影响主流程——调用方 `let _ = record(...)`。
 pub fn record(kind: AuditKind, subject: &str, detail: &str) -> std::io::Result<()> {
-    let path = audit_path().ok_or_else(|| std::io::Error::other(t("无法定位用户主目录")))?;
+    let Some(path) = write_target()? else { return Ok(()); };
     record_at(&path, kind, &now(), subject, detail)
+}
+
+fn write_target() -> std::io::Result<Option<PathBuf>> {
+    if QUIET.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    audit_path()
+        .map(Some)
+        .ok_or_else(|| std::io::Error::other(t("无法定位用户主目录")))
 }
 
 fn record_at(
@@ -222,5 +239,16 @@ mod tests {
     fn timestamp_is_beijing_time() {
         let utc = Utc.with_ymd_and_hms(2026, 10, 9, 6, 0, 0).unwrap();
         assert_eq!(beijing(utc), "2026-10-09T14:00:00+08:00");
+    }
+
+    static QUIET_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn quiet_mode_skips_the_audit_target() {
+        let _guard = QUIET_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        set_quiet(true);
+        assert_eq!(write_target().unwrap(), None, "静默时连要写哪都不问");
+        set_quiet(false);
+        assert!(write_target().unwrap().is_some(), "正常模式照旧有目标文件");
     }
 }

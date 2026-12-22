@@ -74,6 +74,7 @@ ells 把这些收进同一个终端：保险库管凭据、SFTP 管文件、隧�
 ### 脚本、安全与追溯
 
 - 🖧 **无头 CLI** —— `list` / `exec` / `sftp` / `tunnel` / `export` / `completions`，退出码固定 0/1/2/124（成功 / 失败 / 用法与安全闸门 / 超时）。和 TUI 共用同一份保险库；**任何密码、私钥内容、主密码都不会被打印**。
+- 🧳 **临时连接（`ells temp`）** —— 外层程序可直接在本地终端执行 `ells temp --host H --user U` 打开界面直连；主机只在内存里，不写保险库、操作记录与会话记录，认证只走 ssh-agent，主机密钥照常校验。
 - 🔑 **主机密钥 TOFU** —— 首次连接确认并记入 `~/.ells/known_hosts`（OpenSSH 兼容格式，也读 `~/.ssh/known_hosts`）；密钥变化时阻断告警。批量场景用 `-y` / `ELLS_YES=1` 自动接受首次密钥，密钥变更仍然拒绝。
 - 📜 **操作记录与会话落盘** —— 只追加的操作日志（连接、传输、隧道、保险库保存、改主密码）与每次连接保存的终端原始输出，都能在界面里回看。
 - 🪪 **已知主机密钥管理** —— 查看、删除 ells 自己 `known_hosts` 里的记录；`~/.ssh/known_hosts` 只显示、永不改动。
@@ -189,6 +190,7 @@ $env:ELLS_PURGE='1'; irm https://raw.githubusercontent.com/lg10/ells/main/uninst
 ```
 ells [ALIAS] [--dev] [-y] [--check-update]
 ells <子命令> …            无界面，脚本 / CI 用：list · exec · sftp · tunnel · export · completions
+ells temp --host H [--user U] [--port 22] [--label 名称] [-y]   临时连接（界面；ssh-agent，不落盘）
 ```
 
 | 子命令 | 作用 |
@@ -208,6 +210,18 @@ TUI 侧的启动参数：
 - `--dev` —— 从 `~/.ells/hosts.dev.toml` 读取明文主机表（仅开发调试，不做持久化）。
 - `-y, --yes` —— 首次见到的主机密钥自动接受并记录；密钥变更时仍然拒绝。
 - `--check-update` —— 只检查有没有新版本，打印结果就退出（不下载、不启动界面）。
+
+### 临时连接（`ells temp`）
+
+外层程序可以直接在本地终端拉起界面直连一台主机，不在保险库留下痕迹：
+
+```bash
+ells temp --host 10.0.0.5 --user root [--port 22] [--label 名称] [-y]
+```
+
+- 主机只在内存里：不写 `vault.bin`、`audit.log` 与会话记录；跳过主密码解锁与 `~/.ells` 启动杂务，列表里的新增 / 编辑 / 删除 / 导入等写操作键被禁用。
+- 认证只走 **ssh-agent**（先 `ssh-add`），不使用密码、私钥或保险库凭据。
+- 主机密钥照常校验并记入 `~/.ells/known_hosts`；`-y` / `ELLS_YES=1` 自动接受首次见到的新密钥，密钥变更仍然拒绝。
 
 环境变量：`ELLS_LOG=1` 把内部日志写到 stderr；`ELLS_ZMODEM_LOG=1` 额外把 sz/rz 拦截诊断写入 `~/.ells/zmodem.log`；`ELLS_YES=1` 等价于 `-y`；`ELLS_MASTER` 给无头子命令喂主密码（管道里也可以把主密码作为 stdin 第一行）；`ELLS_UPDATE_SOURCES` 指定更新源；`ELLS_LANG=zh|en` 覆盖界面语言（默认跟随系统）。
 

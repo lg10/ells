@@ -1239,6 +1239,8 @@ pub struct App {
     /// 待连接的主机 + 落到哪个标签下标（选标签的规则在 `start_connect` 里定）。
     pub pending_connect: Option<(Host, usize)>,
     pub direct_alias: Option<String>,
+    /// 临时连接模式（`ells temp`）：主机只在内存里，不写保险库 / 会话记录 / 审计。
+    temp_mode: bool,
     pub pending_unlock_action: bool,
     pub status: Option<String>,
     pub done: bool,
@@ -1265,7 +1267,12 @@ pub struct App {
 
 /// 返回 `Ok(true)` 表示更新已替换到位、调用方（主线程）负责拉起新版本：
 /// unix 上 restart 走 exec，必须发生在主线程，工作线程里只能做标记。
-pub async fn run(alias: Option<String>, dev: bool, yes: bool) -> Result<bool> {
+pub async fn run(
+    alias: Option<String>,
+    dev: bool,
+    yes: bool,
+    temp_host: Option<Host>,
+) -> Result<bool> {
     enable_raw_mode()?;
     // 必须在输入流启动前问：查询要独占读 /dev/tty。
     term::enable_keyboard_enhancement();
@@ -1304,7 +1311,7 @@ pub async fn run(alias: Option<String>, dev: bool, yes: bool) -> Result<bool> {
     let policy = HostKeyPolicy::new(hkey_tx, yes);
     let tunnels = TunnelManager::new(tun_tx, policy.clone());
 
-    let mut app = App::startup(tx, rx, alias, dev, policy, tunnels);
+    let mut app = App::startup(tx, rx, alias, dev, policy, tunnels, temp_host);
     let result = app.loop_run(&mut terminal).await;
     let restart = std::mem::take(&mut app.restart_after_exit);
 
@@ -1451,6 +1458,7 @@ impl App {
         dev: bool,
         hostkey: HostKeyPolicy,
         tunnels: TunnelManager,
+        temp_host: Option<Host>,
     ) -> Self {
         let settings = Settings::load();
         // 盘上钉死的语言要在第一帧之前生效（main 里只为 --help 提前认过一次）
@@ -1459,11 +1467,15 @@ impl App {
         // 保险库、known_hosts、自动解锁凭据都在 ~/.ells。首启先把目录收紧再让用户建库；
         // 之后目录已被收紧过（新文件跟着继承），这一遍挪到后台，别让 Windows 上
         // whoami + icacls 两个进程挡在第一帧前面。
+        // 临时连接不建库、不清理旧日志，连 ~/.ells 都不碰（known_hosts 除外）。
+        let temp_mode = temp_host.is_some();
         let vault_ready = vault::vault_exists();
-        if !vault_ready {
-            ells_core::harden_config_dir();
+        if !temp_mode {
+            if !vault_ready {
+                ells_core::harden_config_dir();
+            }
+            spawn_startup_chores(vault_ready);
         }
-        spawn_startup_chores(vault_ready);
         let mut base = Self {
             screen: ScreenKind::List,
             unlock: UnlockState {
@@ -1550,6 +1562,7 @@ impl App {
             vault_key: None,
             pending_connect: None,
             direct_alias: alias,
+            temp_mode: false,
             pending_unlock_action: false,
             status: None,
             done: false,
@@ -1564,6 +1577,18 @@ impl App {
             event_tx: tx,
             event_rx: rx,
         };
+        if let Some(host) = temp_host {
+            let mut app = base;
+            let alias = host.alias.clone();
+            app.vault = Vault::default();
+            app.vault.upsert(host);
+            app.vault_key = None;
+            app.temp_mode = true;
+            app.direct_alias = Some(alias);
+            app.pending_unlock_action = true;
+            app.status = Some(t("临时连接：不保存主机，仅走 ssh-agent").to_string());
+            return app;
+        }
         // 每次启动都问一次（用户选的），缓存只用来把"上次检查"说成"多久之前"
         base.update.checked_at = update::read_cache().map(|c| c.checked_at);
         if base.settings.auto_update {
@@ -5836,6 +5861,10 @@ impl App {
         if self.filtering {
             return self.handle_filter_key(key);
         }
+        if self.temp_mode && is_host_edit_key(&key.code) {
+            self.status = Some(t("临时连接模式：不保存主机").to_string());
+            return;
+        }
         let (list_rows, visible) = self.rows_and_visible();
         let len = visible.len();
         if matches!(key.code, KeyCode::Esc | KeyCode::Char('q'))
@@ -7479,7 +7508,7 @@ impl App {
                     .map(|h| format!("{} · {}", h.alias, h.target()))
                     .unwrap_or_else(|| t("会话").to_string());
                 // 会话落盘：连着就开一个文件，用户关了就收；写不进去只少一份记录
-                slot.log = if self.settings.session_log {
+                slot.log = if record_session_log(self.settings.session_log, self.temp_mode) {
                     sessionlog::Recorder::start(&alias).map(|mut lg| {
                         lg.note(&tf!("会话已建立 · {label}"));
                         lg
@@ -8128,12 +8157,22 @@ impl App {
 
     fn save_vault(&self) {
         let Some(vk) = &self.vault_key else {
-            return; // dev mode has no vault to persist
+            return; // dev/temp mode has no vault to persist
         };
         if let Err(err) = vault::save_vault_key(&self.vault, vk) {
             tracing::warn!(%err, "保存保险库失败");
         }
     }
+}
+
+/// 会话记录开关：临时连接不把终端输出落盘。
+fn record_session_log(enabled: bool, temp_mode: bool) -> bool {
+    enabled && !temp_mode
+}
+
+/// 列表页里会改动主机库的按键：临时模式下拦下来，免得界面说"已保存"其实没落盘。
+fn is_host_edit_key(code: &KeyCode) -> bool {
+    matches!(code, KeyCode::Char('a' | 'e' | 'd' | 'i' | 'f' | 'p'))
 }
 
 impl FormState {
@@ -10066,5 +10105,41 @@ mod editor_shortcut_tests {
         assert_eq!(split_remote_parent("/etc/"), None);
         assert_eq!(split_remote_parent("/etc/.."), None);
         assert_eq!(split_remote_parent("nginx.conf"), None);
+    }
+}
+
+#[cfg(test)]
+mod temp_mode_tests {
+    use super::{is_host_edit_key, record_session_log};
+    use crossterm::event::KeyCode;
+
+    #[test]
+    fn temp_mode_never_writes_session_logs() {
+        assert!(!record_session_log(true, true));
+        assert!(record_session_log(true, false));
+        assert!(!record_session_log(false, false));
+        assert!(!record_session_log(false, true));
+    }
+
+    #[test]
+    fn temp_mode_blocks_host_editing_keys() {
+        for code in [
+            KeyCode::Char('a'),
+            KeyCode::Char('e'),
+            KeyCode::Char('d'),
+            KeyCode::Char('i'),
+            KeyCode::Char('f'),
+            KeyCode::Char('p'),
+        ] {
+            assert!(is_host_edit_key(&code), "{code:?} 应被拦下");
+        }
+        for code in [
+            KeyCode::Enter,
+            KeyCode::Char('q'),
+            KeyCode::Char('s'),
+            KeyCode::Char('?'),
+        ] {
+            assert!(!is_host_edit_key(&code), "{code:?} 不该被拦");
+        }
     }
 }
