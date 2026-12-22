@@ -9,6 +9,28 @@ English summary lives in each GitHub Release note; this file is the full history
 发版流程：把下面的 `[未发布 / Unreleased]` 小节改名为 `[x.y.z] - 日期`，再打 tag。
 CI 的 release 作业会按 tag 从本文件截取对应小节，作为 GitHub Release 说明。
 
+## [0.3.4] - 2026-12-22
+
+### 新增
+- **`ells temp --auth` 多种认证方式**：`agent`（默认，行为与 0.3.3 完全一致）| `none` |
+  `key` | `password` | `auto`。`none` 只发一次 `none` 用户认证，用于内层代理直接放行的场景；
+  `key` 需要 `--identity <私钥路径>`，口令从 `ELLS_IDENTITY_PASSPHRASE` 读取；`password` 的
+  密码从 `ELLS_PASSWORD` 读取（命令行不接受明文口令）；`auto` 依次尝试 `none → agent →
+  （给了 --identity 才试）key`，每一步失败原因都写入错误信息并记日志。缺少参数或环境变量
+  直接以用法错误退出，不交互补问、不解锁保险库；`temp` 仍然绝不读取保险库或要求主密码，
+  主机仍只在内存里，不产生新的配置格式。
+- **主机密钥策略选项**：`ells temp --host-key record | accept-new | reject`（默认 `record`，
+  与 0.3.3 一致：`-y` 只放行首次，密钥变更仍拒绝）；`--host-key accept-new` 接受并覆盖
+  已变更的密钥；`--insecure-host-key` 等同 `accept-new`，只应用于 `127.0.0.1` 这类调用方
+  自托管的回环端点，不要用于真实远端主机。`reject` 只接受已记录且一致的密钥。
+- **机读能力探测**：`ells --version --json` 输出
+  `{"version":"0.3.4","features":["temp","temp-auth-none","temp-auth-key","temp-auth-auto"]}`，
+  调用方可按 `temp-auth-none` 判断是否支持新认证方式；`ells temp --help` 始终列出 `--auth`。
+- **ssh-agent 失败诊断分三类**：端点不存在（点名实际尝试过的端点，Windows 包含
+  `\\.\pipe\openssh-ssh-agent` 与 Pageant）；已连上但未正常应答（保留底层 I/O 错误与
+  os error code）；agent 正常应答但没有密钥（提示先 `ssh-add`）。Windows 修复了 Pageant
+  惰性传输把「没有 agent」误报为 `early eof` 的问题。
+
 ## [0.3.3] - 2026-12-22
 
 ### 新增

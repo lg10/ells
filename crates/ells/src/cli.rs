@@ -10,11 +10,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use ells_core::vault;
 use ells_core::{
-    Auth, Host, HostKeyPolicy,
+    Auth, Host, HostKeyMode, HostKeyPolicy,
     audit::{self, AuditKind},
     ssh, sshconfig,
     tunnel::TunnelEvent,
@@ -96,7 +96,7 @@ pub enum Command {
         #[arg(long, short)]
         out: Option<PathBuf>,
     },
-    /// 临时直连主机（打开界面；只走 ssh-agent，不写入保险库）
+    /// 临时直连主机（打开界面；--auth 默认 agent，不写入保险库）
     Temp(TempArgs),
     /// 打印 shell 补全脚本：ells completions bash
     Completions {
@@ -105,7 +105,39 @@ pub enum Command {
     },
 }
 
-/// `ells temp`：用一份不落盘的主机信息直接打开界面连接，认证固定走 ssh-agent。
+/// 私钥口令的环境变量名；口令绝不从 argv 读，避免出现在进程列表里。
+pub const ENV_IDENTITY_PASSPHRASE: &str = "ELLS_IDENTITY_PASSPHRASE";
+/// `--auth password` 的密码环境变量名；同样不接受命令行明文口令。
+pub const ENV_PASSWORD: &str = "ELLS_PASSWORD";
+
+/// `ells temp --auth` 的认证方式。
+#[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TempAuthMode {
+    #[default]
+    Agent,
+    None,
+    Key,
+    Password,
+    Auto,
+}
+
+/// `ells temp --host-key` 的主机密钥策略。
+#[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TempHostKeyMode {
+    #[default]
+    Record,
+    AcceptNew,
+    Reject,
+}
+
+/// 校验并构造完成后交给界面直连的临时主机与主机密钥策略。
+#[derive(Debug)]
+pub struct TempLaunch {
+    pub host: Host,
+    pub host_key: HostKeyMode,
+}
+
+/// `ells temp`：用一份不落盘的主机信息直接打开界面连接，认证方式由 `--auth` 决定。
 #[derive(Args, Debug)]
 pub struct TempArgs {
     /// 主机名或 IP
@@ -120,13 +152,32 @@ pub struct TempArgs {
     /// 界面里显示的名称（默认 user@host）
     #[arg(long)]
     pub label: Option<String>,
+    /// 认证方式：agent | none | key | password | auto（默认 agent）；key 需 --identity，口令读 ELLS_IDENTITY_PASSPHRASE；password 口令读 ELLS_PASSWORD；auto 依次试 none → agent →（给了 --identity 才试）key
+    #[arg(long, value_enum, default_value = "agent")]
+    pub auth: TempAuthMode,
+    /// 私钥路径（--auth key 必填；--auth auto 给了才尝试密钥认证；口令从环境变量 ELLS_IDENTITY_PASSPHRASE 读取）
+    #[arg(long)]
+    pub identity: Option<String>,
+    /// 主机密钥策略：record（默认，-y 只放行首次，变更仍拒绝）| accept-new（首次与变更都接受并写入）| reject（只接受已记录且一致的密钥）
+    #[arg(long, value_enum, default_value = "record")]
+    pub host_key: TempHostKeyMode,
+    /// 等同于 --host-key accept-new：接受并覆盖已变更的主机密钥。风险边界：只用于 127.0.0.1 这类调用方自托管的回环端点，不要用于真实远端主机
+    #[arg(long, conflicts_with = "host_key")]
+    pub insecure_host_key: bool,
     /// 自动接受并记录首次见到的主机密钥（密钥变更仍会拒绝）
     #[arg(short = 'y', long)]
     pub yes: bool,
 }
 
 impl TempArgs {
-    pub fn into_host(self) -> Host {
+    pub fn prepare(self) -> std::result::Result<TempLaunch, String> {
+        self.prepare_with_env(|key| std::env::var(key).ok())
+    }
+
+    pub fn prepare_with_env<F>(self, env: F) -> std::result::Result<TempLaunch, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let user = self
             .user
             .map(|u| u.trim().to_string())
@@ -136,14 +187,72 @@ impl TempArgs {
             .label
             .map(|l| l.trim().to_string())
             .filter(|l| !l.is_empty());
-        Host {
+        let env_non_empty = |key: &str| env(key).filter(|value| !value.is_empty());
+
+        let mut password = None;
+        let auth = match self.auth {
+            TempAuthMode::Agent => Auth::Agent,
+            TempAuthMode::None => Auth::None,
+            TempAuthMode::Key => {
+                let identity = self
+                    .identity
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| t("--auth key 需要 --identity <私钥路径>").to_string())?;
+                let passphrase = env_non_empty(ENV_IDENTITY_PASSPHRASE);
+                Auth::PrimaryKey {
+                    path: identity.to_string(),
+                    passphrase,
+                }
+            }
+            TempAuthMode::Password => {
+                let value = env_non_empty(ENV_PASSWORD).ok_or_else(|| {
+                    tf!(
+                        "--auth password 需要环境变量 {}（不接受命令行明文口令）",
+                        ENV_PASSWORD
+                    )
+                })?;
+                password = Some(value);
+                Auth::Password
+            }
+            TempAuthMode::Auto => {
+                let identity = self
+                    .identity
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+                    .map(str::to_string);
+                let passphrase = if identity.is_some() {
+                    env_non_empty(ENV_IDENTITY_PASSPHRASE)
+                } else {
+                    None
+                };
+                Auth::Auto {
+                    identity,
+                    passphrase,
+                }
+            }
+        };
+        let host_key = if self.insecure_host_key {
+            HostKeyMode::AcceptNew
+        } else {
+            match self.host_key {
+                TempHostKeyMode::Record => HostKeyMode::Record,
+                TempHostKeyMode::AcceptNew => HostKeyMode::AcceptNew,
+                TempHostKeyMode::Reject => HostKeyMode::Reject,
+            }
+        };
+        let host = Host {
             alias: label.unwrap_or_else(|| format!("{user}@{}", self.host)),
             hostname: self.host,
             port: self.port,
             user,
-            auth: Auth::Agent,
+            auth,
+            password,
             ..Default::default()
-        }
+        };
+        Ok(TempLaunch { host, host_key })
     }
 }
 
@@ -713,16 +822,37 @@ mod tests {
         assert!(!text.contains("备注"), "{text}");
     }
 
-    #[test]
-    fn temp_args_build_an_agent_only_host() {
-        let host = TempArgs {
-            host: "10.0.0.5".into(),
+    fn temp_args(host: &str) -> TempArgs {
+        TempArgs {
+            host: host.into(),
             user: Some("root".into()),
             port: 2222,
             label: Some("prod".into()),
             yes: false,
+            auth: TempAuthMode::Agent,
+            identity: None,
+            host_key: TempHostKeyMode::Record,
+            insecure_host_key: false,
         }
-        .into_host();
+    }
+
+    fn env_with<'a>(
+        pairs: &'a [(&'a str, &'a str)],
+    ) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| (*v).to_string())
+        }
+    }
+
+    #[test]
+    fn temp_args_default_agent_and_record_need_no_env() {
+        let launch = temp_args("10.0.0.5")
+            .prepare_with_env(|_| panic!("agent 默认路径不应读取凭据环境变量"))
+            .unwrap();
+        let host = launch.host;
         assert_eq!(host.alias, "prod");
         assert_eq!(host.hostname, "10.0.0.5");
         assert_eq!(host.user, "root");
@@ -731,20 +861,120 @@ mod tests {
         assert!(host.password.is_none());
         assert!(host.jump.is_none());
         assert!(host.forwards.is_empty());
+        assert_eq!(launch.host_key, HostKeyMode::Record);
     }
 
     #[test]
     fn temp_args_default_label_is_user_at_host() {
-        let host = TempArgs {
-            host: "10.0.0.5".into(),
-            user: Some("alice".into()),
-            port: 22,
-            label: None,
-            yes: false,
-        }
-        .into_host();
+        let mut args = temp_args("10.0.0.5");
+        args.user = Some("alice".into());
+        args.port = 22;
+        args.label = None;
+        let host = args.prepare_with_env(env_with(&[])).unwrap().host;
         assert_eq!(host.alias, "alice@10.0.0.5");
         assert_eq!(host.port, 22);
+    }
+
+    #[test]
+    fn temp_auth_none_needs_no_identity_or_agent() {
+        let mut args = temp_args("127.0.0.1");
+        args.auth = TempAuthMode::None;
+        let host = args
+            .prepare_with_env(|_| panic!("none 不应读取环境变量"))
+            .unwrap()
+            .host;
+        assert!(matches!(host.auth, Auth::None));
+        assert!(host.password.is_none());
+    }
+
+    #[test]
+    fn temp_auth_key_requires_identity_and_reads_passphrase_from_env() {
+        let mut args = temp_args("10.0.0.5");
+        args.auth = TempAuthMode::Key;
+        let err = args.prepare_with_env(env_with(&[])).unwrap_err();
+        assert!(err.contains("--identity"), "{err}");
+
+        let mut args = temp_args("10.0.0.5");
+        args.auth = TempAuthMode::Key;
+        args.identity = Some("/keys/id_ed25519".into());
+        let host = args
+            .prepare_with_env(env_with(&[(ENV_IDENTITY_PASSPHRASE, "key-secret")]))
+            .unwrap()
+            .host;
+        assert!(matches!(
+            host.auth,
+            Auth::PrimaryKey { ref path, ref passphrase }
+                if path == "/keys/id_ed25519" && passphrase.as_deref() == Some("key-secret")
+        ));
+        assert!(host.password.is_none());
+    }
+
+    #[test]
+    fn temp_auth_password_reads_password_from_env_only() {
+        let mut args = temp_args("10.0.0.5");
+        args.auth = TempAuthMode::Password;
+        let err = args.prepare_with_env(env_with(&[])).unwrap_err();
+        assert!(err.contains(ENV_PASSWORD), "{err}");
+
+        let mut args = temp_args("10.0.0.5");
+        args.auth = TempAuthMode::Password;
+        let host = args
+            .prepare_with_env(env_with(&[(ENV_PASSWORD, "pw-secret")]))
+            .unwrap()
+            .host;
+        assert!(matches!(host.auth, Auth::Password));
+        assert_eq!(host.password.as_deref(), Some("pw-secret"));
+    }
+
+    #[test]
+    fn temp_auth_auto_takes_identity_only_when_given() {
+        let mut args = temp_args("10.0.0.5");
+        args.auth = TempAuthMode::Auto;
+        let host = args
+            .prepare_with_env(|_| panic!("auto 没给 identity 时不应读取口令环境变量"))
+            .unwrap()
+            .host;
+        assert!(matches!(
+            host.auth,
+            Auth::Auto { identity: None, passphrase: None }
+        ));
+
+        let mut args = temp_args("10.0.0.5");
+        args.auth = TempAuthMode::Auto;
+        args.identity = Some("/keys/id_ed25519".into());
+        let host = args
+            .prepare_with_env(env_with(&[(ENV_IDENTITY_PASSPHRASE, "pp")]))
+            .unwrap()
+            .host;
+        assert!(matches!(
+            host.auth,
+            Auth::Auto { identity: Some(ref p), passphrase: Some(ref pp) }
+                if p == "/keys/id_ed25519" && pp == "pp"
+        ));
+    }
+
+    #[test]
+    fn temp_host_key_flags_map_to_the_core_policy() {
+        let mut args = temp_args("127.0.0.1");
+        args.host_key = TempHostKeyMode::AcceptNew;
+        assert_eq!(
+            args.prepare_with_env(env_with(&[])).unwrap().host_key,
+            HostKeyMode::AcceptNew
+        );
+
+        let mut args = temp_args("127.0.0.1");
+        args.host_key = TempHostKeyMode::Reject;
+        assert_eq!(
+            args.prepare_with_env(env_with(&[])).unwrap().host_key,
+            HostKeyMode::Reject
+        );
+
+        let mut args = temp_args("127.0.0.1");
+        args.insecure_host_key = true;
+        assert_eq!(
+            args.prepare_with_env(env_with(&[])).unwrap().host_key,
+            HostKeyMode::AcceptNew
+        );
     }
 
     #[test]

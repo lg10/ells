@@ -20,7 +20,7 @@ pub use metrics::{
     CpuSample, DiskSample, LoadSample, MAX_PROCESS_ROWS, MemSample, PROCESS_COMMAND, Probe,
     ProcSample, ProcSort, PROBE_COMMAND, parse_processes,
 };
-pub use hostkey::{HostKeyPolicy, HostKeyPrompt, KeyTrust, KnownEntry};
+pub use hostkey::{HostKeyMode, HostKeyPolicy, HostKeyPrompt, KeyTrust, KnownEntry};
 pub use reconnect::ReconnectParams;
 pub use secure_fs::write_atomic;
 pub use ssh::{RemoteEvent, RemoteSession};

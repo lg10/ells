@@ -6,6 +6,8 @@ pub static ENTRIES: &[(&str, &str)] = &[
     ("--stdin 要求标准输入是管道或文件（当前是终端）", "--stdin needs stdin to be a pipe or file (it is a terminal)"),
     ("ells tunnel 需要主机别名，或加 --all 起全部有规则的机器", "ells tunnel needs a host alias, or --all to start every host with rules"),
     ("ells：{}", "ells: {}"),
+    ("--auth key 需要 --identity <私钥路径>", "--auth key requires --identity <private key path>"),
+    ("--auth password 需要环境变量 {}（不接受命令行明文口令）", "--auth password requires the {} environment variable (plaintext passwords on the command line are not accepted)"),
     ("主密码：", "Master password: "),
     ("从标准输入读主密码失败", "Failed to read the master password from stdin"),
     ("保险库解锁失败（主密码不对或 vault.bin 损坏）", "Vault unlock failed (wrong master password, or vault.bin is damaged)"),

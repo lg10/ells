@@ -10,7 +10,7 @@ use crossterm::terminal::EnterAlternateScreen;
 use ells_core::host::{Auth, Forward, Host};
 use ells_core::ssh::RemoteSession;
 use ells_core::vault::{self, VaultKey};
-use ells_core::{HostKeyPolicy, HostKeyPrompt, KeyTrust, PortMap, TunnelEvent, TunnelManager, TunnelState, Vault, audit, filter, hostkey, sessionlog};
+use ells_core::{HostKeyMode, HostKeyPolicy, HostKeyPrompt, KeyTrust, PortMap, TunnelEvent, TunnelManager, TunnelState, Vault, audit, filter, hostkey, sessionlog};
 use ells_core::audit::AuditKind;
 use ells_term::{MouseAction, MouseButton};
 use ells_transfer::{self, Cancel, FileEntry, Progress};
@@ -1272,6 +1272,7 @@ pub async fn run(
     dev: bool,
     yes: bool,
     temp_host: Option<Host>,
+    host_key_mode: HostKeyMode,
 ) -> Result<bool> {
     enable_raw_mode()?;
     // 必须在输入流启动前问：查询要独占读 /dev/tty。
@@ -1308,7 +1309,7 @@ pub async fn run(
             }
         }
     });
-    let policy = HostKeyPolicy::new(hkey_tx, yes);
+    let policy = HostKeyPolicy::new(hkey_tx, yes).with_mode(host_key_mode);
     let tunnels = TunnelManager::new(tun_tx, policy.clone());
 
     let mut app = App::startup(tx, rx, alias, dev, policy, tunnels, temp_host);
@@ -1578,6 +1579,11 @@ impl App {
             event_rx: rx,
         };
         if let Some(host) = temp_host {
+            let temp_status = if matches!(host.auth, Auth::Agent) {
+                t("临时连接：不保存主机，仅走 ssh-agent").to_string()
+            } else {
+                tf!("临时连接：不保存主机，认证方式 {}", host.auth_label())
+            };
             let mut app = base;
             let alias = host.alias.clone();
             app.vault = Vault::default();
@@ -1586,7 +1592,7 @@ impl App {
             app.temp_mode = true;
             app.direct_alias = Some(alias);
             app.pending_unlock_action = true;
-            app.status = Some(t("临时连接：不保存主机，仅走 ssh-agent").to_string());
+            app.status = Some(temp_status);
             return app;
         }
         // 每次启动都问一次（用户选的），缓存只用来把"上次检查"说成"多久之前"
@@ -8192,7 +8198,7 @@ impl FormState {
         let auth_value = match host.map(|h| &h.auth) {
             Some(Auth::Password) | None => "password",
             Some(Auth::PrimaryKey { .. }) => "key",
-            Some(Auth::Agent) => "agent",
+            Some(Auth::Agent | Auth::None | Auth::Auto { .. }) => "agent",
         };
         let key_path = match host.map(|h| &h.auth) {
             Some(Auth::PrimaryKey { path, .. }) => path.clone(),

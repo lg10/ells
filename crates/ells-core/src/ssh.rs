@@ -1020,52 +1020,149 @@ async fn rsa_hash(
 
 async fn authenticate(handle: &mut russh::client::Handle<Handler>, host: &Host) -> Result<()> {
     match &host.auth {
-        Auth::Password => {
-            let password = host
-                .password
-                .as_deref()
-                .context(t("该主机没有保存密码"))?;
-            let result = handle
-                .authenticate_password(&host.user, password)
-                .await
-                .map_err(|e| anyhow!("{}", tf!("密码认证失败: {e}")))?;
-            describe(result, t("密码"))
-        }
+        Auth::Password => authenticate_password(handle, host).await,
         Auth::PrimaryKey { path, passphrase } => {
-            let expanded = expand_tilde(path);
-            if expanded.ends_with(".pub") {
-                bail!("{}", tf!("私钥路径指向的是公钥(.pub)，请选择私钥文件"));
-            }
-            let raw = std::fs::read_to_string(&expanded)
-                .with_context(|| format!("无法读取私钥文件 {}", expanded))?;
-            let key = if raw.contains("DEK-Info: DES-EDE3-CBC") {
-                let pass = passphrase.as_deref().ok_or_else(|| {
-                    anyhow!("{}", tf!("该私钥为旧式 DES-EDE3-CBC 加密格式，请在「私钥口令」中填写其密码"))
-                })?;
-                let der = decrypt_des3_pem(&raw, pass)
-                    .with_context(|| format!("解密旧式 3DES 私钥失败（口令可能不正确）: {}", expanded))?;
-                russh::keys::decode_secret_key(&pkcs1_pem(&der), None)
-                    .map_err(|e| anyhow!("{}", tf!("解析已解密的 PKCS#1 私钥失败: {e}")))?
-            } else {
-                match russh::keys::load_secret_key(&expanded, passphrase.as_deref()) {
-                    Ok(k) => k,
-                    Err(e) if raw.contains("DEK-Info:") => return Err(e).with_context(|| {
-                        format!("无法加载加密私钥 {expanded}（旧式加密格式暂不支持，可用 ssh-keygen -p -m PEM 转换）")
-                    }),
-                    Err(e) => return Err(e)
-                        .with_context(|| format!("无法加载私钥 {}", expanded)),
-                }
-            };
-            let hash = rsa_hash(handle, key.algorithm()).await;
-            let key = russh::keys::PrivateKeyWithHashAlg::new(std::sync::Arc::new(key), hash);
-            let result = handle
-                .authenticate_publickey(&host.user, key)
-                .await
-                .map_err(|e| anyhow!("{}", tf!("密钥认证失败: {e}")))?;
-            describe(result, t("密钥"))
+            authenticate_primary_key(handle, host, path, passphrase.as_deref()).await
         }
         Auth::Agent => authenticate_agent(handle, host).await,
+        Auth::None => authenticate_none(handle, host).await,
+        Auth::Auto {
+            identity,
+            passphrase,
+        } => authenticate_auto(handle, host, identity.as_deref(), passphrase.as_deref()).await,
     }
+}
+
+async fn authenticate_password(
+    handle: &mut russh::client::Handle<Handler>,
+    host: &Host,
+) -> Result<()> {
+    let password = host
+        .password
+        .as_deref()
+        .context(t("该主机没有保存密码"))?;
+    let result = handle
+        .authenticate_password(&host.user, password)
+        .await
+        .map_err(|e| anyhow!("{}", tf!("密码认证失败: {e}")))?;
+    describe(result, t("密码"))
+}
+
+async fn authenticate_primary_key(
+    handle: &mut russh::client::Handle<Handler>,
+    host: &Host,
+    path: &str,
+    passphrase: Option<&str>,
+) -> Result<()> {
+    let expanded = expand_tilde(path);
+    if expanded.ends_with(".pub") {
+        bail!("{}", tf!("私钥路径指向的是公钥(.pub)，请选择私钥文件"));
+    }
+    let raw = std::fs::read_to_string(&expanded)
+        .with_context(|| format!("无法读取私钥文件 {}", expanded))?;
+    let key = if raw.contains("DEK-Info: DES-EDE3-CBC") {
+        let pass = passphrase.ok_or_else(|| {
+            anyhow!("{}", tf!("该私钥为旧式 DES-EDE3-CBC 加密格式，请在「私钥口令」中填写其密码"))
+        })?;
+        let der = decrypt_des3_pem(&raw, pass)
+            .with_context(|| format!("解密旧式 3DES 私钥失败（口令可能不正确）: {}", expanded))?;
+        russh::keys::decode_secret_key(&pkcs1_pem(&der), None)
+            .map_err(|e| anyhow!("{}", tf!("解析已解密的 PKCS#1 私钥失败: {e}")))?
+    } else {
+        match russh::keys::load_secret_key(&expanded, passphrase) {
+            Ok(k) => k,
+            Err(e) if raw.contains("DEK-Info:") => return Err(e).with_context(|| {
+                format!("无法加载加密私钥 {expanded}（旧式加密格式暂不支持，可用 ssh-keygen -p -m PEM 转换）")
+            }),
+            Err(e) => return Err(e)
+                .with_context(|| format!("无法加载私钥 {}", expanded)),
+        }
+    };
+    let hash = rsa_hash(handle, key.algorithm()).await;
+    let key = russh::keys::PrivateKeyWithHashAlg::new(std::sync::Arc::new(key), hash);
+    let result = handle
+        .authenticate_publickey(&host.user, key)
+        .await
+        .map_err(|e| anyhow!("{}", tf!("密钥认证失败: {e}")))?;
+    describe(result, t("密钥"))
+}
+
+fn methods_names(methods: &russh::MethodSet) -> String {
+    let names: Vec<&str> = methods.iter().map(|m| <&str>::from(m)).collect();
+    if names.is_empty() {
+        "-".to_string()
+    } else {
+        names.join(", ")
+    }
+}
+
+fn none_rejected_message(methods: &russh::MethodSet, partial_success: bool) -> String {
+    tf!(
+        "服务器 none 认证{}；仍可用的认证方式: {}",
+        if partial_success {
+            t("已通过，但需要后续步骤")
+        } else {
+            t("被拒绝")
+        },
+        methods_names(methods)
+    )
+}
+
+async fn authenticate_none(
+    handle: &mut russh::client::Handle<Handler>,
+    host: &Host,
+) -> Result<()> {
+    let result = handle
+        .authenticate_none(&host.user)
+        .await
+        .map_err(|e| anyhow!("{}", tf!("none 认证请求失败: {e}")))?;
+    match result {
+        russh::client::AuthResult::Success => Ok(()),
+        russh::client::AuthResult::Failure {
+            remaining_methods,
+            partial_success,
+        } => Err(anyhow!(
+            "{}",
+            none_rejected_message(&remaining_methods, partial_success)
+        )),
+    }
+}
+
+async fn authenticate_auto(
+    handle: &mut russh::client::Handle<Handler>,
+    host: &Host,
+    identity: Option<&str>,
+    passphrase: Option<&str>,
+) -> Result<()> {
+    let mut failures = Vec::new();
+
+    if let Err(err) = authenticate_none(handle, host).await {
+        record_auto_failure(&mut failures, "none", err);
+    } else {
+        return Ok(());
+    }
+    if let Err(err) = authenticate_agent(handle, host).await {
+        record_auto_failure(&mut failures, "agent", err);
+    } else {
+        return Ok(());
+    }
+    if let Some(identity) = identity {
+        if let Err(err) = authenticate_primary_key(handle, host, identity, passphrase).await {
+            record_auto_failure(&mut failures, "key", err);
+        } else {
+            return Ok(());
+        }
+    }
+    Err(anyhow!(
+        "{}",
+        tf!("自动认证全部失败：{}", failures.join("; "))
+    ))
+}
+
+fn record_auto_failure(failures: &mut Vec<String>, step: &str, err: anyhow::Error) {
+    let detail = format!("{err:#}");
+    tracing::warn!(step, error = %detail, "自动认证尝试失败");
+    failures.push(format!("{step}: {detail}"));
 }
 
 /// ssh-agent / Pageant 认证：把签名外包给 agent，ells 进程不接触私钥。
@@ -1077,9 +1174,9 @@ async fn authenticate_agent(handle: &mut russh::client::Handle<Handler>, host: &
     let identities = client
         .request_identities()
         .await
-        .map_err(|e| anyhow!("{}", tf!("向 ssh-agent 查询密钥失败: {e}")))?;
+        .map_err(|e| anyhow!("{}", agent_unexpected_reply_message(&e)))?;
     if identities.is_empty() {
-        bail!("{}", tf!("ssh-agent 里没有任何密钥（先用 ssh-add 加入密钥再试）"));
+        bail!("{}", agent_empty_message());
     }
     let mut last = None;
     for identity in identities {
@@ -1088,13 +1185,70 @@ async fn authenticate_agent(handle: &mut russh::client::Handle<Handler>, host: &
         let result = handle
             .authenticate_publickey_with(&host.user, public, hash, &mut client)
             .await
-            .map_err(|e| anyhow!("{}", tf!("ssh-agent 认证失败: {e}")))?;
+            .map_err(|e| {
+                anyhow!(
+                    "{}",
+                    tf!("ssh-agent 认证失败: {}", describe_agent_auth_error(&e))
+                )
+            })?;
         match result {
             russh::client::AuthResult::Success => return Ok(()),
             failure @ russh::client::AuthResult::Failure { .. } => last = Some(failure),
         }
     }
     describe(last.expect(t("agent 至少提供了一把密钥")), "ssh-agent")
+}
+
+fn describe_io_error(io: &std::io::Error) -> String {
+    format!(
+        "{io} (kind: {:?}, raw_os_error: {:?})",
+        io.kind(),
+        io.raw_os_error()
+    )
+}
+
+fn describe_agent_reply_error(err: &russh::keys::Error) -> String {
+    match err {
+        russh::keys::Error::IO(io) => describe_io_error(io),
+        other => format!("{other}"),
+    }
+}
+
+fn describe_agent_auth_error(err: &russh::AgentAuthError) -> String {
+    match err {
+        russh::AgentAuthError::Key(key_err) => describe_agent_reply_error(key_err),
+        other => format!("{other}"),
+    }
+}
+
+fn agent_unexpected_reply_message(err: &russh::keys::Error) -> String {
+    tf!(
+        "已连上 ssh-agent，但 agent 未正常应答: {}",
+        describe_agent_reply_error(err)
+    )
+}
+
+fn agent_empty_message() -> String {
+    t("agent 里没有可用密钥，请先执行 ssh-add").to_string()
+}
+
+#[cfg(any(unix, test))]
+fn agent_missing_unix_message(endpoint: &str, detail: &str) -> String {
+    tf!("找不到 ssh-agent 端点（{}）：{}", endpoint, detail)
+}
+
+#[cfg(any(windows, test))]
+fn agent_missing_windows_message(
+    pipe_path: &str,
+    pipe_detail: &str,
+    pageant_detail: &str,
+) -> String {
+    tf!(
+        "找不到 ssh-agent 端点 `{}`，也未找到 Pageant（OpenSSH 管道: {}；Pageant: {}）",
+        pipe_path,
+        pipe_detail,
+        pageant_detail
+    )
 }
 
 /// 按平台连接可用的 agent：Windows 先试 OpenSSH 命名管道再试 Pageant，
@@ -1104,10 +1258,32 @@ async fn connect_agent(
 ) -> Result<russh::keys::agent::client::AgentClient<Box<dyn russh::keys::agent::client::AgentStream + Send + Unpin>>>
 {
     use russh::keys::agent::client::AgentClient;
-    let client = AgentClient::connect_env()
-        .await
-        .map_err(|e| anyhow!("{}", tf!("连不上 ssh-agent（SSH_AUTH_SOCK 未设置或已失效）: {e}")))?;
-    Ok(client.dynamic())
+    match AgentClient::connect_env().await {
+        Ok(client) => Ok(client.dynamic()),
+        Err(russh::keys::Error::EnvVar(var)) => {
+            bail!("{}", agent_missing_unix_message(var, t("环境变量未设置")))
+        }
+        Err(russh::keys::Error::BadAuthSock) => {
+            let sock = std::env::var("SSH_AUTH_SOCK").unwrap_or_default();
+            let detail = tf!("套接字 {} 不存在", sock);
+            bail!("{}", agent_missing_unix_message(&sock, &detail))
+        }
+        Err(russh::keys::Error::IO(io))
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            let sock = std::env::var("SSH_AUTH_SOCK").unwrap_or_default();
+            let detail = describe_io_error(&io);
+            bail!("{}", agent_missing_unix_message(&sock, &detail))
+        }
+        Err(err) => {
+            let sock = std::env::var("SSH_AUTH_SOCK").unwrap_or_default();
+            let detail = describe_agent_reply_error(&err);
+            bail!("{}", tf!("连不上 ssh-agent（{}）: {}", sock, detail))
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1115,13 +1291,87 @@ async fn connect_agent(
 ) -> Result<russh::keys::agent::client::AgentClient<Box<dyn russh::keys::agent::client::AgentStream + Send + Unpin>>>
 {
     use russh::keys::agent::client::AgentClient;
-    if let Ok(client) = AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await {
-        return Ok(client.dynamic());
+    const OPENSSH_AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
+    const PIPE_CONNECT_TIMEOUT_MS: u64 = 1500;
+
+    let pipe_result = tokio::time::timeout(
+        std::time::Duration::from_millis(PIPE_CONNECT_TIMEOUT_MS),
+        AgentClient::connect_named_pipe(OPENSSH_AGENT_PIPE),
+    )
+    .await;
+    let (pipe_detail, pipe_absent) = match pipe_result {
+        Ok(Ok(client)) => return Ok(client.dynamic()),
+        Ok(Err(err)) => {
+            let absent = matches!(
+                &err,
+                russh::keys::Error::IO(io) if io.kind() == std::io::ErrorKind::NotFound
+            );
+            (describe_agent_reply_error(&err), absent)
+        }
+        Err(_) => (
+            tf!("等待端点超时（{} 毫秒）", PIPE_CONNECT_TIMEOUT_MS),
+            false,
+        ),
+    };
+    if !pageant_window_present() {
+        if pipe_absent {
+            bail!(
+                "{}",
+                agent_missing_windows_message(
+                    OPENSSH_AGENT_PIPE,
+                    &pipe_detail,
+                    t("未运行")
+                )
+            )
+        }
+        bail!(
+            "{}",
+            tf!(
+                "连不上 ssh-agent：{} 失败（{}）；Pageant 未运行",
+                OPENSSH_AGENT_PIPE,
+                pipe_detail
+            )
+        )
     }
-    let client = AgentClient::connect_pageant()
-        .await
-        .map_err(|e| anyhow!("{}", tf!("连不上 ssh-agent / Pageant（请确认 ssh-agent 服务或 Pageant 正在运行）: {e}")))?;
-    Ok(client.dynamic())
+    match AgentClient::connect_pageant().await {
+        Ok(client) => Ok(client.dynamic()),
+        Err(err) => {
+            let pageant_detail = describe_agent_reply_error(&err);
+            if pipe_absent {
+                bail!(
+                    "{}",
+                    agent_missing_windows_message(
+                        OPENSSH_AGENT_PIPE,
+                        &pipe_detail,
+                        &pageant_detail
+                    )
+                )
+            }
+            bail!(
+                "{}",
+                tf!(
+                    "连不上 ssh-agent：{} 失败（{}）；Pageant 也失败（{}）",
+                    OPENSSH_AGENT_PIPE,
+                    pipe_detail,
+                    pageant_detail
+                )
+            )
+        }
+    }
+}
+
+/// Pageant 的 WM_COPYDATA 传输是惰性流，`connect_pageant()` 在 Pageant 没运行时也会返回 Ok，
+/// 直到读应答才报 early eof。先确认 Pageant 窗口存在，才能把「端点不存在」和「连上不应答」分开。
+#[cfg(windows)]
+fn pageant_window_present() -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn FindWindowW(class_name: *const u16, window_name: *const u16) -> *mut std::ffi::c_void;
+    }
+    let class_name: Vec<u16> = "Pageant\0".encode_utf16().collect();
+    let window_name: Vec<u16> = "Pageant\0".encode_utf16().collect();
+    let hwnd = unsafe { FindWindowW(class_name.as_ptr(), window_name.as_ptr()) };
+    !hwnd.is_null()
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -1292,5 +1542,62 @@ mod session_end_tests {
         assert!(!end(false, Stop::Broken).is_graceful());
         // 一条收尾消息都没收到
         assert!(!end(false, Stop::Running).is_graceful());
+    }
+}
+
+#[cfg(test)]
+mod temp_auth_diag_tests {
+    use super::*;
+
+    #[test]
+    fn none_failure_lists_remaining_methods_without_debug_wrapper() {
+        let methods = russh::MethodSet::from(
+            &[russh::MethodKind::PublicKey, russh::MethodKind::Password][..],
+        );
+        let msg = none_rejected_message(&methods, false);
+        assert!(msg.contains("none"), "{msg}");
+        assert!(msg.contains("publickey"), "{msg}");
+        assert!(msg.contains("password"), "{msg}");
+        assert!(!msg.contains("MethodSet"), "{msg}");
+    }
+
+    #[test]
+    fn agent_reply_errors_keep_io_display_kind_and_os_code() {
+        let early = russh::keys::Error::IO(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "early eof",
+        ));
+        let detail = describe_agent_reply_error(&early);
+        assert!(detail.contains("early eof"), "{detail}");
+        assert!(detail.contains("UnexpectedEof"), "{detail}");
+        assert!(detail.contains("raw_os_error"), "{detail}");
+
+        let os = russh::keys::Error::IO(std::io::Error::from_raw_os_error(232));
+        let detail = describe_agent_reply_error(&os);
+        assert!(detail.contains("232"), "{detail}");
+
+        let msg = agent_unexpected_reply_message(&early);
+        assert!(msg.contains("已连上 ssh-agent"), "{msg}");
+        assert!(msg.contains("未正常应答"), "{msg}");
+        assert!(msg.contains("early eof"), "{msg}");
+    }
+
+    #[test]
+    fn missing_endpoint_messages_name_the_actual_endpoints() {
+        let pipe = r"\\.\pipe\openssh-ssh-agent";
+        let msg = agent_missing_windows_message(pipe, "os error 2", "Pageant: os error 2");
+        assert!(msg.contains(pipe), "{msg}");
+        assert!(msg.contains("Pageant"), "{msg}");
+        assert!(!msg.contains("early eof"), "{msg}");
+
+        let unix = agent_missing_unix_message("SSH_AUTH_SOCK", "not set");
+        assert!(unix.contains("SSH_AUTH_SOCK"), "{unix}");
+    }
+
+    #[test]
+    fn empty_agent_message_points_to_ssh_add() {
+        let msg = agent_empty_message();
+        assert!(msg.contains("ssh-add"), "{msg}");
+        assert!(msg.contains("没有可用密钥"), "{msg}");
     }
 }

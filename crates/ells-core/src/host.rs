@@ -12,6 +12,13 @@ pub enum Auth {
         passphrase: Option<String>,
     },
     Agent,
+    None,
+    Auto {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        passphrase: Option<String>,
+    },
 }
 
 /// 一条端口转发规则，对应 `ssh -L` / `-R` / `-D`。
@@ -454,6 +461,8 @@ impl Host {
             Auth::Password => t("密码"),
             Auth::PrimaryKey { .. } => t("密钥"),
             Auth::Agent => "agent",
+            Auth::None => "none",
+            Auth::Auto { .. } => "auto",
         }
     }
 

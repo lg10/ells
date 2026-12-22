@@ -74,7 +74,7 @@ ells pulls it into one terminal: the vault holds credentials, SFTP moves files, 
 ### Scripts, safety & traceability
 
 - 🖧 **Headless CLI** — `list` / `exec` / `sftp` / `tunnel` / `export` / `completions` with a fixed exit-code contract (0 OK · 1 failure · 2 usage or safety gate · 124 timeout). Same vault as the TUI; no password or key material is ever printed.
-- 🧳 **Temporary connection (`ells temp`)** — an outer program can launch the UI straight to a host from the local terminal; the host lives in memory only (no vault, audit log or session logs), auth is ssh-agent only, and host keys are still verified.
+- 🧳 **Temporary connection (`ells temp`)** — an outer program can launch the UI straight to a host from the local terminal; the host lives in memory only (no vault, audit log or session logs). Auth supports `--auth agent|none|key|password|auto` (default `agent`; secrets are read from environment variables only, never argv), host keys are still verified, and `--host-key` / `--insecure-host-key` adjust the host-key policy.
 - 🔑 **Host-key TOFU** — first-seen keys are confirmed and recorded in `~/.ells/known_hosts` (OpenSSH format; existing `~/.ssh/known_hosts` entries are honoured). A changed key blocks the session; `-y` / `ELLS_YES=1` auto-accepts first-seen keys for scripts.
 - 📜 **Audit log & transcripts** — an append-only operation log (connects, transfers, tunnels, vault saves, master-password changes) and per-session transcripts in `~/.ells/logs`, both readable in-app.
 - 🪪 **Known-hosts panel** — see and forget entries in ells's own `known_hosts`; `~/.ssh/known_hosts` is displayed read-only and never modified.
@@ -190,7 +190,7 @@ The same vault, without starting the UI — for scripts, CI and troubleshooting:
 ```
 ells [ALIAS] [--dev] [-y] [--check-update]
 ells <subcommand> …    headless, for scripts and CI: list · exec · sftp · tunnel · export · completions
-ells temp --host H [--user U] [--port 22] [--label name] [-y]    temporary connection (UI; ssh-agent, nothing saved)
+ells temp --host H [--auth mode] [--user U] [--port 22] [--label name] [-y]    temporary connection (UI; nothing saved)
 ```
 
 | Subcommand | What it does |
@@ -216,14 +216,20 @@ TUI flags:
 An outer program can open the UI in the local terminal straight to one host without leaving a trace in the vault:
 
 ```bash
-ells temp --host 10.0.0.5 --user root [--port 22] [--label name] [-y]
+ells temp --host 10.0.0.5 --user root [--port 22] [--label name] [--auth mode] [-y]
 ```
 
-- The host lives in memory only: nothing is written to `vault.bin`, `audit.log` or session logs; master-password unlocking and `~/.ells` startup chores are skipped, and host-editing keys (add / edit / delete / import, etc.) are blocked in the list.
-- Authentication uses **ssh-agent only** (`ssh-add` first) — no password, private key or vault credentials.
-- Host keys are still verified and recorded in `~/.ells/known_hosts`; `-y` / `ELLS_YES=1` auto-accepts a first-seen key, while key changes are still refused.
+- The host lives in memory only: nothing is written to `vault.bin`, `audit.log` or session logs; master-password unlocking and `~/.ells` startup chores are skipped, and host-editing keys (add / edit / delete / import, etc.) are blocked in the list. Missing options or credentials fail immediately without prompting, and the vault is never read.
+- `--auth` modes (default `agent`, identical to 0.3.3):
+  - `agent` — ssh-agent / Pageant only (`ssh-add` first).
+  - `none` — send a single `none` user-auth request, for inner proxies that allow it; a rejection lists the server's remaining methods.
+  - `key` — use `--identity <private key path>`; a passphrase comes from `ELLS_IDENTITY_PASSPHRASE`.
+  - `password` — the password comes from `ELLS_PASSWORD` (plaintext on the command line is not accepted).
+  - `auto` — try `none → agent → (key when --identity is given)`, recording every failed step's reason in the error.
+- Host keys are still verified and recorded in `~/.ells/known_hosts`. `--host-key record|accept-new|reject` (default `record`): under `record`, `-y` / `ELLS_YES=1` auto-accepts a first-seen key while key changes are still refused; `accept-new` accepts and overwrites first-seen and changed keys; `reject` only accepts a recorded matching key. `--insecure-host-key` is an alias for `accept-new` and **must only be used for caller-owned loopback endpoints such as `127.0.0.1`**, never for real remote hosts.
+- Capability probe: `ells --version --json` prints `version` and `features` (including `temp-auth-none`, `temp-auth-key`, `temp-auth-auto`), and `ells temp --help` always lists `--auth`.
 
-Environment: `ELLS_LOG=1` logs to stderr; `ELLS_ZMODEM_LOG=1` additionally writes sz/rz interception diagnostics to `~/.ells/zmodem.log`; `ELLS_YES=1` == `-y`; `ELLS_MASTER` feeds the master password to the headless subcommands (the first stdin line works too when you pipe); `ELLS_UPDATE_SOURCES` selects update sources (`github` or mirror prefixes, comma / semicolon separated); `ELLS_LANG=zh|en` overrides the UI language (the default follows the system).
+Environment: `ELLS_LOG=1` logs to stderr; `ELLS_ZMODEM_LOG=1` additionally writes sz/rz interception diagnostics to `~/.ells/zmodem.log`; `ELLS_YES=1` == `-y`; `ELLS_MASTER` feeds the master password to the headless subcommands (the first stdin line works too when you pipe); `ELLS_IDENTITY_PASSPHRASE` supplies the key passphrase for `ells temp --auth key` / `auto`; `ELLS_PASSWORD` supplies the password for `ells temp --auth password`; `ELLS_UPDATE_SOURCES` selects update sources (`github` or mirror prefixes, comma / semicolon separated); `ELLS_LANG=zh|en` overrides the UI language (the default follows the system).
 
 Config lives in `~/.ells/`: `vault.bin` (credentials), `settings.ini`, `known_hosts`, `audit.log` (operation log), `logs/` (session transcripts), `ssh_config.export` (the `x` output), `update.cache` (last update check).
 

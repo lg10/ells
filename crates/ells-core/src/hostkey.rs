@@ -45,6 +45,37 @@ pub enum KeyTrust {
     Changed,
 }
 
+/// 主机密钥策略：默认沿用 TOFU + `-y` 只放行首次；显式开关给调用方自托管的回环端点用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HostKeyMode {
+    /// 默认（与 0.3.3 相同）：`-y` 只自动接受首次记录，密钥变更仍走询问/拒绝。
+    #[default]
+    Record,
+    /// 首次和密钥变更都自动接受并覆盖写回 known_hosts（只应用于可信回环端点）。
+    AcceptNew,
+    /// 只接受与记录一致的密钥；首次与变更都直接拒绝，不询问也不写入。
+    Reject,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModeAction {
+    Allow,
+    AcceptAndRecord,
+    Reject,
+    Normal,
+}
+
+fn action_for(mode: HostKeyMode, trust: KeyTrust) -> ModeAction {
+    if trust == KeyTrust::Matched {
+        return ModeAction::Allow;
+    }
+    match mode {
+        HostKeyMode::Record => ModeAction::Normal,
+        HostKeyMode::AcceptNew => ModeAction::AcceptAndRecord,
+        HostKeyMode::Reject => ModeAction::Reject,
+    }
+}
+
 /// 连接期共享的主机密钥策略。
 #[derive(Clone)]
 pub struct HostKeyPolicy {
@@ -53,6 +84,7 @@ pub struct HostKeyPolicy {
     ask: Ask,
     accept_new: bool,
     trust_all: bool,
+    mode: HostKeyMode,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -72,6 +104,7 @@ impl HostKeyPolicy {
             ask: Ask::Channel,
             accept_new,
             trust_all: false,
+            mode: HostKeyMode::Record,
         }
     }
 
@@ -87,6 +120,7 @@ impl HostKeyPolicy {
             },
             accept_new,
             trust_all: false,
+            mode: HostKeyMode::Record,
         }
     }
 
@@ -97,7 +131,13 @@ impl HostKeyPolicy {
             ask: Ask::Never,
             accept_new: false,
             trust_all: true,
+            mode: HostKeyMode::Record,
         }
+    }
+
+    pub fn with_mode(mut self, mode: HostKeyMode) -> Self {
+        self.mode = mode;
+        self
     }
 
     /// 校验一把服务器密钥；必要时向 UI 发问并等待回答。
@@ -106,8 +146,29 @@ impl HostKeyPolicy {
             return true;
         }
         let trust = evaluate(host, port, key);
-        if trust == KeyTrust::Matched {
-            return true;
+        match action_for(self.mode, trust) {
+            ModeAction::Allow => return true,
+            ModeAction::Reject => {
+                tracing::warn!(
+                    host,
+                    port,
+                    trust = ?trust,
+                    "主机密钥策略为 reject，拒绝未记录或已变更的密钥"
+                );
+                return false;
+            }
+            ModeAction::AcceptAndRecord => {
+                let result = if trust == KeyTrust::Changed {
+                    replace(host, port, key)
+                } else {
+                    record(host, port, key)
+                };
+                if let Err(err) = result {
+                    tracing::warn!(%err, "写入 known_hosts 失败");
+                }
+                return true;
+            }
+            ModeAction::Normal => {}
         }
         if trust == KeyTrust::Unknown && self.accept_new {
             if let Err(err) = record(host, port, key) {
@@ -543,6 +604,30 @@ mod tests {
         assert!(text.contains("h1 ssh-rsa"));
         assert!(text.contains("h2 ssh-ed25519"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_key_modes_decide_unknown_and_changed_consistently() {
+        use HostKeyMode::*;
+        use KeyTrust::*;
+        assert_eq!(action_for(Record, Matched), ModeAction::Allow);
+        assert_eq!(action_for(Record, Unknown), ModeAction::Normal);
+        assert_eq!(action_for(Record, Changed), ModeAction::Normal);
+        assert_eq!(action_for(AcceptNew, Matched), ModeAction::Allow);
+        assert_eq!(action_for(AcceptNew, Unknown), ModeAction::AcceptAndRecord);
+        assert_eq!(action_for(AcceptNew, Changed), ModeAction::AcceptAndRecord);
+        assert_eq!(action_for(Reject, Matched), ModeAction::Allow);
+        assert_eq!(action_for(Reject, Unknown), ModeAction::Reject);
+        assert_eq!(action_for(Reject, Changed), ModeAction::Reject);
+    }
+
+    #[test]
+    fn default_host_key_mode_is_record() {
+        assert_eq!(HostKeyMode::default(), HostKeyMode::Record);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let policy = HostKeyPolicy::new(tx, true);
+        assert_eq!(policy.mode, HostKeyMode::Record);
+        assert_eq!(policy.clone().with_mode(HostKeyMode::Reject).mode, HostKeyMode::Reject);
     }
 
     #[test]

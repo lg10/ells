@@ -280,6 +280,12 @@ pub fn to_config_text(hosts: &[Host]) -> String {
             Auth::Agent => {
                 out.push_str(t("    # ells 通过 ssh-agent 认证\n"));
             }
+            Auth::None => {
+                out.push_str(t("    # ells 不做认证（none）\n"));
+            }
+            Auth::Auto { .. } => {
+                out.push_str(t("    # ells 依次尝试 none / ssh-agent / 密钥认证\n"));
+            }
         }
         if let Some(jump) = &host.jump {
             out.push_str(&format!("    ProxyJump {jump}\n"));
