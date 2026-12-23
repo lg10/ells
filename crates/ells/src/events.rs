@@ -63,6 +63,13 @@ pub enum AppEvent {
     },
     /// 用户在"连接已断开"弹窗里点了重连。
     Reconnect { slot: u32, host: Host },
+    /// 密码认证的主机没存密码：连接前弹框问到的密码（None = 取消）。
+    /// 不带 slot：弹窗期间不能切标签，回到事件环时仍落在发起连接的那一格。
+    ConnectPassword {
+        host: Host,
+        target: Option<usize>,
+        password: Option<String>,
+    },
     /// 自动重连定时器到点。`seq` 是这一路的代号：期间用户 Ctrl-]、关标签或
     /// 自己重连过，代号就对不上，这条定时就作废（同 `ZmodemClear`）。
     AutoReconnect {

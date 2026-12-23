@@ -145,8 +145,8 @@ pub static ENTRIES: &[(&str, &str)] = &[
         " Tab/↓ next · Enter pick key/jump host · ←/→ auth · Ctrl-R reveals the passphrase field",
     ),
     (
-        " ＊ 为必填 · 鼠标点击定位 · 按钮 Enter/点击 保存 · 私钥口令仅加密私钥才填",
-        " * required · click to focus · Enter/click the button to save · passphrase only for encrypted keys",
+        " ＊ 为必填 · 鼠标点击定位 · 按钮 Enter/点击 保存 · 密码可留空（连接时再问）· 私钥口令仅加密私钥才填",
+        " * required · click to focus · Enter/click the button to save · password may be left empty (asked when connecting) · passphrase only for encrypted keys",
     ),
     (
         " 选择跳板机 · ↑↓ 选择 · Enter 确认 · Esc 关闭 ",
@@ -178,7 +178,7 @@ pub static ENTRIES: &[(&str, &str)] = &[
         " docker ps output detected · {} opens containers (ports / start-stop / details)",
     ),
     (
-        " 点击上方按钮或输入 sz/rz 传输文件 · 滚轮回看输出 · 拖选复制",
-        " Click a button above or type sz/rz to transfer · wheel scrollback · drag to copy",
+        " 点击上方按钮或输入 sz/rz 传输文件 · 滚轮回看输出 · 拖选松手即复制",
+        " Click a button above or type sz/rz to transfer · wheel scrollback · drag-release to copy",
     ),
 ];

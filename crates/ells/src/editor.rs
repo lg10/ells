@@ -41,8 +41,9 @@ pub fn wheel_kind(delta: i8) -> MouseEventKind {
     }
 }
 
-/// 系统剪贴板：写出走 OSC 52，与会话里拖选复制同一条路（SSH 里也能落到本机）；
-/// 读回由终端粘贴事件负责，这里保留内部副本供 vim 的 `p` 使用。
+/// 系统剪贴板：写出走 `term::copy_text`，与会话里拖选复制同一条路
+/// （macOS 走 pbcopy，其余走 OSC 52）；读回由终端粘贴事件负责，
+/// 这里保留内部副本供 vim 的 `p` 使用。
 struct TerminalClipboard {
     text: String,
     emit: bool,
@@ -57,7 +58,7 @@ impl Default for TerminalClipboard {
 impl ClipboardTrait for TerminalClipboard {
     fn set_text(&mut self, text: String) {
         if self.emit && !text.is_empty() {
-            crate::term::copy_osc52(&text);
+            crate::term::copy_text(&text);
         }
         self.text = text;
     }

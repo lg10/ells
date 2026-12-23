@@ -17,7 +17,7 @@ pub use audit::AuditKind;
 pub use filter::Ranked;
 pub use host::{Auth, EndpointKind, Forward, Host};
 pub use metrics::{
-    CpuSample, DiskSample, LoadSample, MAX_PROCESS_ROWS, MemSample, PROCESS_COMMAND, Probe,
+    CpuSample, DiskSample, LoadSample, MAX_PROCESS_ROWS, MemSample, PROCESS_COMMANDS, Probe,
     ProcSample, ProcSort, PROBE_COMMAND, parse_processes,
 };
 pub use hostkey::{HostKeyMode, HostKeyPolicy, HostKeyPrompt, KeyTrust, KnownEntry};

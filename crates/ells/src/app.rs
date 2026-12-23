@@ -1058,6 +1058,8 @@ pub struct Prompt {
     pub hint: Option<&'static str>,
     /// 允许空值提交（搜索框清空 = 取消过滤）
     pub allow_empty: bool,
+    /// 密文输入：画面只显示圆点；提交时不裁剪首尾空白（密码可能自带空格）
+    pub secret: bool,
     /// None = 用户取消
     on_done: Box<dyn FnOnce(Option<String>) + Send>,
 }
@@ -1427,6 +1429,15 @@ fn edit_key_hint(letter: char) -> String {
         format!("⌘{} / {ctrl}", letter.to_ascii_uppercase())
     } else {
         ctrl
+    }
+}
+
+/// 复制成功后的状态行文案：按实际写进哪里来说（macOS 的 pbcopy 是系统剪贴板，
+/// 其余终端走 OSC 52）。
+fn copied_status(n: usize, route: term::ClipboardRoute) -> String {
+    match route {
+        term::ClipboardRoute::System => tf!("已复制 {n} 个字符（系统剪贴板）"),
+        term::ClipboardRoute::Osc52 => tf!("已复制 {n} 个字符（OSC 52 剪贴板）"),
     }
 }
 
@@ -1897,6 +1908,9 @@ impl App {
                 AppEvent::UpdateDone(res) => self.on_update_done(res),
                 AppEvent::Connected { res, .. } => self.on_connected(res),
                 AppEvent::Reconnect { host, .. } => self.start_connect(host, Some(self.work)),
+                AppEvent::ConnectPassword { host, target, password } => {
+                    self.on_connect_password(host, target, password);
+                }
                 AppEvent::AutoReconnect { host, attempt, seq, .. } => {
                     self.on_reconnect_timer(host, attempt, seq);
                 }
@@ -2719,6 +2733,12 @@ impl App {
     }
 
     async fn handle_session_key(&mut self, key: &KeyEvent) {
+        // ⌘C / Ctrl+Shift+C：有选区就复制进系统剪贴板并吞掉这个键。
+        // Terminal.app 不把 ⌘C 转发给程序（那里靠拖选松手即复制），
+        // 支持 Kitty 扩展键的终端则会送进来，这里接住。
+        if self.copy_session_selection(key) {
+            return;
+        }
         let binds = self.settings.keybinds;
         // 文件浏览器是 ells 自己的画面，直通期间开它等于和远端抢同一块屏幕：
         // 和下面 F1/F3 一样，这时这个键原样交给远端。
@@ -2768,6 +2788,30 @@ impl App {
         self.forward_to_remote(key);
     }
 
+    /// 会话页的复制快捷键（⌘C / Ctrl+Shift+C）：有非空选区就写进剪贴板并返回 true
+    ///（这个键被吞掉，不发给远端）。没有选区时返回 false，按键照旧走原路。
+    fn copy_session_selection(&mut self, key: &KeyEvent) -> bool {
+        let is_c = matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'));
+        let super_c = is_c && key.modifiers.contains(KeyModifiers::SUPER);
+        let ctrl_shift_c = is_c
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && key.modifiers.contains(KeyModifiers::SHIFT);
+        if !(super_c || ctrl_shift_c) {
+            return false;
+        }
+        let area = ui::session_emu_rect(self.last_area, self.footer_rows(self.work));
+        let Some(text) = self.slots[self.work].session.as_mut().and_then(|s| {
+            let text = s.selected_text(area);
+            (!text.is_empty()).then_some(text)
+        }) else {
+            return false;
+        };
+        let route = term::copy_text(&text);
+        let n = text.chars().count();
+        self.slots[self.work].status = Some(copied_status(n, route));
+        true
+    }
+
     /// 内嵌会话里镜像输入行，认出手敲的 vi 命令。
     /// 返回 true 表示这个键已被吞掉：回车改走本地编辑器，或正在确认中。
     fn intercept_vi_command(
@@ -2791,6 +2835,11 @@ impl App {
             || binds.matches(Action::CloseTab, key)
             || binds.matches(Action::Redraw, key)
         {
+            return false;
+        }
+        // Cmd 组合是宿主界面键（复制等在上面就处理了），不是发给远端的输入，
+        // 同样不能把这一行的镜像打成不可信。
+        if key.modifiers.contains(KeyModifiers::SUPER) {
             return false;
         }
         if slot.vi_pending.is_some() {
@@ -2921,7 +2970,12 @@ impl App {
     fn forward_to_remote(&mut self, key: &KeyEvent) {
         let binds = self.settings.keybinds;
         let action = match &mut self.slots[self.work].session {
-            Some(s) => s.handle_key(key, &binds),
+            Some(s) => {
+                // 新提示符刚出现（回车、Ctrl-C、cd 换了 PS1）时先把命令行锚点补上，
+                // 之后单击命令行才能定位光标
+                s.refresh_prompt_anchor();
+                s.handle_key(key, &binds)
+            }
             None => SessionAction::Keep,
         };
         if action == SessionAction::Detach {
@@ -2943,6 +2997,7 @@ impl App {
             error: None,
             hint: Some(t("回车跳到首个命中 · n/N 下一条/上一条 · Esc 退出")),
             allow_empty: true,
+            secret: false,
             on_done: Box::new(move |value| {
                 let _ = tx.send(AppEvent::Search { slot: slot_id, value });
             }),
@@ -3987,17 +4042,32 @@ impl App {
             None => return,
         };
         // 原地单击只清空选区：不把光标下的一个字符悄悄塞进剪贴板。
+        // 但点在当前命令行上时，把光标挪到点击的位置（超过行尾就到行尾）。
         if !copyable || text.is_empty() {
-            if let Some(s) = &mut self.slots[self.work].session {
+            let slot = &mut self.slots[self.work];
+            let delta = if copyable {
+                None
+            } else {
+                slot.session
+                    .as_ref()
+                    .and_then(|s| s.click_cursor_delta(area, column, row))
+            };
+            if let Some(s) = &mut slot.session {
                 s.clear_selection();
+            }
+            if let Some(d) = delta.filter(|d| *d != 0) {
+                if let Some(s) = &mut slot.session {
+                    s.move_cursor_horizontal(d);
+                }
+                // 光标动过了，本地行镜像不再代表远端那一行
+                slot.vi_line.mark_untrusted();
             }
             return;
         }
-        term::copy_osc52(&text);
+        let route = term::copy_text(&text);
         let n = text.chars().count();
-        self.slots[self.work].status = Some(tf!("已复制 {n} 个字符（OSC 52 剪贴板）"));
+        self.slots[self.work].status = Some(copied_status(n, route));
     }
-
     /// 滚轮：会话=回看历史；浏览器=移动选择（列表窗口跟随滚动）。
     fn handle_scroll(&mut self, column: u16, row: u16, delta: i8, modifiers: KeyModifiers) {
         // 编辑器面板里的滚轮滚的是正文视图，不是下层会话的历史。
@@ -5171,6 +5241,7 @@ impl App {
             error: None,
             hint: None,
             allow_empty: false,
+            secret: false,
             on_done: Box::new(move |name| {
                 let Some(name) = name else { return };
                 let path = ells_transfer::remote_join(&dir, &name);
@@ -5205,6 +5276,7 @@ impl App {
             error: None,
             hint: None,
             allow_empty: false,
+            secret: false,
             on_done: Box::new(move |name| {
                 let Some(name) = name else { return };
                 let to = ells_transfer::remote_join(&parent, &name);
@@ -5258,6 +5330,7 @@ impl App {
             error: None,
             hint: None,
             allow_empty: false,
+            secret: false,
             on_done: Box::new(move |mode| {
                 let Some(mode) = mode else { return };
                 let Some(bits) = ells_transfer::parse_mode(&mode) else {
@@ -5748,7 +5821,7 @@ impl App {
             lines.push(tf!("…共 {} 台", fresh.len()));
         }
         lines.push(String::new());
-        lines.push(t("密码认证的机器导入后需在「编辑」里补密码。").to_string());
+        lines.push(t("密码认证的机器没有存密码，第一次连接时会弹框问一次（不写进保险库）。").to_string());
         let tx = self.event_tx.clone();
         let count = fresh.len();
         self.choice = Some(Choice {
@@ -6476,7 +6549,7 @@ impl App {
                 KeyCode::Char('r') => reload = true,
                 KeyCode::Char('c') | KeyCode::Char('y') => {
                     if let Some(text) = v.copy_text() {
-                        crate::term::copy_osc52(&text);
+                        crate::term::copy_text(&text);
                         copied = true;
                     }
                 }
@@ -6584,7 +6657,7 @@ impl App {
                 KeyCode::End | KeyCode::Char('G') => v.detail_scroll_end(visible),
                 KeyCode::Char('c') | KeyCode::Char('y') => {
                     if let Some(data) = &v.detail.data {
-                        crate::term::copy_osc52(&detail_copy_text(data));
+                        crate::term::copy_text(&detail_copy_text(data));
                         copied = true;
                     }
                 }
@@ -6977,8 +7050,53 @@ impl App {
         }
     }
 
+    /// 密码认证但没存密码：连接前弹框问一次。密码只留在内存里的 Host 上，
+    /// 不写回保险库；断开后的重连沿用这份内存密码，不再重复问。
+    fn ask_connect_password(&mut self, host: Host, target: Option<usize>) {
+        let tx = self.event_tx.clone();
+        let alias = host.alias.clone();
+        self.prompt = Some(Prompt {
+            title: tf!("连接 {alias}"),
+            label: t("密码"),
+            buffer: String::new(),
+            error: None,
+            hint: Some(t("仅用于本次连接，不写入保险库")),
+            allow_empty: false,
+            secret: true,
+            on_done: Box::new(move |password| {
+                let _ = tx.send(AppEvent::ConnectPassword { host, target, password });
+            }),
+        });
+    }
+
+    fn on_connect_password(&mut self, mut host: Host, target: Option<usize>, password: Option<String>) {
+        let Some(password) = password else {
+            if self.screen == ScreenKind::Connecting {
+                self.screen = ScreenKind::List;
+            }
+            self.status = Some(tf!("已取消连接 {}", host.alias));
+            return;
+        };
+        host.password = Some(password);
+        // 直连首屏（ells <别名>）会先把页面切到 Connecting 再问密码：填完继续留在连接页
+        let direct = self.screen == ScreenKind::Connecting;
+        self.start_connect(host, target);
+        if direct {
+            self.screen = ScreenKind::Connecting;
+        }
+    }
+
     /// 开始连接。`target` = 落到哪个标签；None = 当前标签空着就用它，否则新开一个。
     fn start_connect(&mut self, host: Host, target: Option<usize>) {
+        // 密码认证但没存密码：先弹框问一次，只留在内存里跟着这次连接走。
+        // hostname 和 user 都空的条目不是正常的密码登录主机，不该向用户要密码。
+        if matches!(&host.auth, Auth::Password)
+            && host.password.as_deref().is_none_or(str::is_empty)
+            && !(host.hostname.is_empty() && host.user.is_empty())
+        {
+            self.ask_connect_password(host, target);
+            return;
+        }
         let idx = match target {
             Some(idx) => idx.min(self.slots.len() - 1),
             None if self.slots[self.active].is_idle() => self.active,
@@ -7322,11 +7440,37 @@ impl App {
         };
         let tx = self.event_tx.clone();
         tokio::spawn(async move {
-            let res = target
-                .probe(ells_core::PROCESS_COMMAND, PROC_TIMEOUT, PROC_MAX_BYTES)
-                .await
-                .map(|text| ells_core::parse_processes(&text, kind, ells_core::MAX_PROCESS_ROWS))
-                .map_err(|e| format!("{e:#}"));
+            // 各家的 ps 写法差得很远，而且 BusyBox 会用退出码 0 吐出解析不了的行：
+            // 所以逐条候选去试，以"解析出非空列表"为准。总时长不超 PROC_TIMEOUT，
+            // 避免一条候选超时后把整轮刷新拖成几十秒。
+            let deadline = tokio::time::Instant::now() + PROC_TIMEOUT;
+            let mut procs = Vec::new();
+            let mut last_err: Option<String> = None;
+            let mut any_reply = false;
+            for cmd in ells_core::PROCESS_COMMANDS {
+                let Some(left) = deadline.checked_duration_since(tokio::time::Instant::now())
+                else {
+                    break;
+                };
+                if left.is_zero() {
+                    break;
+                }
+                match target.probe(cmd, left, PROC_MAX_BYTES).await {
+                    Ok(text) => {
+                        any_reply = true;
+                        procs =
+                            ells_core::parse_processes(&text, kind, ells_core::MAX_PROCESS_ROWS);
+                        if !procs.is_empty() {
+                            break;
+                        }
+                    }
+                    Err(e) => last_err = Some(format!("{e:#}")),
+                }
+            }
+            let res = match last_err {
+                Some(err) if !any_reply => Err(err),
+                _ => Ok(procs),
+            };
             let _ = tx.send(AppEvent::ProcProbe { slot: id, seq, res });
         });
     }
@@ -7730,8 +7874,13 @@ impl App {
         match key.code {
             KeyCode::Esc => self.answer_prompt(None),
             KeyCode::Enter => {
-                let raw = self.prompt.as_ref().map(|p| p.buffer.clone()).unwrap_or_default();
-                let value = raw.trim();
+                let (raw, secret) = self
+                    .prompt
+                    .as_ref()
+                    .map(|p| (p.buffer.clone(), p.secret))
+                    .unwrap_or_default();
+                // 密码可能自带首尾空格，原样提交；普通输入照旧裁掉首尾空白
+                let value = if secret { raw.as_str() } else { raw.trim() };
                 let allow_empty = self.prompt.as_ref().is_some_and(|p| p.allow_empty);
                 if value.is_empty() && !allow_empty {
                     if let Some(p) = self.prompt.as_mut() {
@@ -7792,6 +7941,7 @@ impl App {
                     self.slots[self.work].vi_line.observe_paste(text);
                 }
                 if let Some(s) = &mut self.slots[self.work].session {
+                    s.refresh_prompt_anchor();
                     s.handle_paste(text);
                 }
             }
@@ -8367,12 +8517,8 @@ impl FormState {
             return Err(tf!("{}是必填项", missing.join(t("、"))));
         }
         let auth = match self.auth_value() {
-            "password" => {
-                if self.value_of(FieldRole::Password).is_empty() {
-                    return Err(t("密码认证需要填写密码").to_string());
-                }
-                Auth::Password
-            }
+            // 密码可以不填：保存时留空，真正连接时再弹框问一次（不写进保险库）
+            "password" => Auth::Password,
             "key" => {
                 if self.value_of(FieldRole::KeyPath).trim().is_empty() {
                     return Err(t("密钥认证需要填写私钥路径").to_string());
@@ -8414,7 +8560,8 @@ impl FormState {
             user,
             auth,
             password: if self.auth_value() == "password" {
-                Some(self.value_of(FieldRole::Password).to_string())
+                let pw = self.value_of(FieldRole::Password);
+                if pw.trim().is_empty() { None } else { Some(pw.to_string()) }
             } else {
                 None
             },
@@ -9440,6 +9587,23 @@ mod required_tests {
         // 三项全空才是过去那句笼统的"别名、主机、用户是必填项"
         let blank = FormState::new(None);
         assert_eq!(blank.build_host(None).unwrap_err(), "别名、主机、用户是必填项");
+    }
+
+    /// 密码认证的「密码」不是必填：留空也能保存（Host.password = None），连接时再问；
+    /// 填了就原样存成 Some。
+    #[test]
+    fn password_auth_may_be_saved_without_a_password() {
+        let mut form = FormState::new(None);
+        set(&mut form, FieldRole::Alias, "web");
+        set(&mut form, FieldRole::Hostname, "10.0.0.1");
+        set(&mut form, FieldRole::User, "root");
+        set(&mut form, FieldRole::Auth, "password");
+        let host = form.build_host(None).unwrap();
+        assert_eq!(host.auth, Auth::Password);
+        assert_eq!(host.password, None, "留空必须存成 None，不能存空串");
+        set(&mut form, FieldRole::Password, "hunter2");
+        let host = form.build_host(None).unwrap();
+        assert_eq!(host.password.as_deref(), Some("hunter2"));
     }
 
     /// ＊ 标的必须 exactly 是 build_host 会拦下来的那三项，多个少个都是骗人。

@@ -81,15 +81,16 @@ pub fn shutdown() {
     }
 }
 
-/// 主线程前台守卫 + 空闲时的事件泵（仅 macOS 有意义）。
+/// 主线程前台守卫 + 事件泵（仅 macOS 有意义）。
 #[cfg(target_os = "macos")]
 mod foreground {
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
-    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-    use objc2_foundation::{NSDate, NSRunLoop};
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSEventMask};
+    use objc2_foundation::{NSDate, NSDefaultRunLoopMode};
     use std::sync::OnceLock;
-    use std::sync::mpsc::{Receiver, RecvTimeoutError};
+    use std::sync::mpsc::{Receiver, TryRecvError};
+    use std::time::{Duration, Instant};
 
     use super::Job;
 
@@ -106,6 +107,32 @@ mod foreground {
     /// AppKit 是否已经正式拉起（第一次弹框之后）。
     static LAUNCHED: OnceLock<()> = OnceLock::new();
 
+    /// 从 NSApplication 的事件队列里取事件交给 `sendEvent:` 派发，最多跑 `budget`。
+    ///
+    /// 只转 `NSRunLoop` 不够：AppKit 的事件必须经 `nextEventMatchingMask:…` +
+    /// `sendEvent:` 才算真正处理。否则弹过一次面板、进程以 Accessory 在系统里
+    /// 注册成 GUI 应用后，事件队列没人清、系统等不到应答，就会把 ells 标成"未响应"。
+    fn pump(app: &NSApplication, budget: Duration) {
+        let deadline = Instant::now() + budget;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let step = (deadline - now).min(Duration::from_millis(10));
+            let until = NSDate::dateWithTimeIntervalSinceNow(step.as_secs_f64());
+            let event = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                NSEventMask::Any,
+                Some(&*until),
+                unsafe { NSDefaultRunLoopMode },
+                true,
+            );
+            if let Some(event) = event {
+                app.sendEvent(&event);
+            }
+        }
+    }
+
     impl Foreground {
         pub fn acquire() -> Self {
             let Some(mtm) = MainThreadMarker::new() else {
@@ -115,9 +142,21 @@ mod foreground {
             if LAUNCHED.set(()).is_ok() {
                 app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
                 app.finishLaunching();
+                // 先把 finishLaunching 期间积下的事件派发掉，再请求激活
+                pump(&app, Duration::from_millis(30));
             }
-            #[allow(deprecated)]
-            app.activateIgnoringOtherApps(true);
+            // 激活是异步的，而且首次启动时那一下请求可能落在正式拉起之前被丢掉：
+            // 不等它生效就直接 runModal，第一次的面板会是一张灰的、点不动的窗口
+            // （关掉重开才正常）。这里边泵事件边重试激活，直到 isActive 或超时。
+            let deadline = Instant::now() + Duration::from_millis(1200);
+            loop {
+                #[allow(deprecated)]
+                app.activateIgnoringOtherApps(true);
+                pump(&app, Duration::from_millis(40));
+                if app.isActive() || Instant::now() >= deadline {
+                    break;
+                }
+            }
             Self { app: Some(app) }
         }
     }
@@ -130,23 +169,28 @@ mod foreground {
         }
     }
 
-    /// 取下一个对话框任务。没有任务时不能一直停在 `recv()`：面板关闭后
-    /// AppKit 还有收尾事件（XPC 回执、视图服务拆除）要走主线程 run loop，
-    /// 主线程不转，共享的 openAndSavePanelService 就会等这个客户端到天荒地老，
-    /// 访达的打开/保存面板跟着一起转圈。空闲时让 run loop 跑一小步再回来等。
-    pub fn next_job(rx: &Receiver<Job>) -> Option<Job> {
-        // 还没弹过面板：AppKit 尚未启动，没有收尾事件要跑，直接阻塞等。
+    fn launched_app() -> Option<Retained<NSApplication>> {
         if LAUNCHED.get().is_none() {
-            return rx.recv().ok();
+            return None;
         }
+        let mtm = MainThreadMarker::new()?;
+        Some(NSApplication::sharedApplication(mtm))
+    }
+
+    /// 取下一个对话框任务。面板弹过一次后 AppKit 已经正式拉起：空闲时不能停在
+    /// `recv()` 上，也不能只转 NSRunLoop —— 要像 NSApplication 那样持续泵事件并
+    /// 派发。既处理面板关闭后的 XPC 收尾（否则共享的 openAndSavePanelService 被
+    /// 拖住、访达跟着转圈），也回应系统发来的激活/AppleEvent，避免被误报"未响应"。
+    pub fn next_job(rx: &Receiver<Job>) -> Option<Job> {
+        // 还没弹过面板：AppKit 尚未启动，没有事件要泵，直接阻塞等。
+        let Some(app) = launched_app() else {
+            return rx.recv().ok();
+        };
         loop {
-            match rx.recv_timeout(std::time::Duration::from_millis(20)) {
+            match rx.try_recv() {
                 Ok(job) => return Some(job),
-                Err(RecvTimeoutError::Timeout) => {
-                    NSRunLoop::currentRunLoop()
-                        .runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.01));
-                }
-                Err(RecvTimeoutError::Disconnected) => return None,
+                Err(TryRecvError::Disconnected) => return None,
+                Err(TryRecvError::Empty) => pump(&app, Duration::from_millis(20)),
             }
         }
     }

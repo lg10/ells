@@ -43,10 +43,10 @@ edtui = { version = "0.11.7", default-features = false, features = ["syntax-high
 libc = "0.2"
 
 # 仅 macOS：弹对话框前把 AppKit 正式拉起（见 dialog.rs 注释）。版本与 rfd 0.15.4
-# 内部所用一致，特性取两者的交集就够用。
+# 内部所用一致，特性取两者的交集就够用；NSEvent 用于空闲时泵系统事件（防"未响应"）。
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSRunningApplication"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSRunningApplication", "NSEvent"] }
 # 对话框服务空闲时转主线程 run loop，给 AppKit 的面板收尾事件留出处理机会
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDate", "NSRunLoop", "NSObjCRuntime", "NSString"] }
 

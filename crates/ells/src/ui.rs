@@ -1817,7 +1817,7 @@ fn draw_help(f: &mut Frame, area: Rect, app: &App) {
         binds.display(Action::HostList),
     );
     let term_body = tf!(
-        "直接打字即发往远端 · {} 文件浏览器 · {} 内嵌/直通 · {} 关闭标签 · {} 整屏重绘 · {} 容器视图（Docker socket 直连，读不到就回落 docker ps；端口逐行展开 / 回车 启停重启 / 详情含资源占用 / 端口中心 / TSV 复制）· 滚轮回看 · 拖选复制（OSC 52）· {} 搜索历史输出（回看时按 / 同样可用，n/N 上下条）· {} 回主机列表 · F1 帮助",
+        "直接打字即发往远端 · {} 文件浏览器 · {} 内嵌/直通 · {} 关闭标签 · {} 整屏重绘 · {} 容器视图（Docker socket 直连，读不到就回落 docker ps；端口逐行展开 / 回车 启停重启 / 详情含资源占用 / 端口中心 / TSV 复制）· 滚轮回看 · 拖选松手即复制（mac 写系统剪贴板，其余走 OSC 52）· 选中后 Cmd+C / Ctrl+Shift+C 可再复制 · {} 搜索历史输出（回看时按 / 同样可用，n/N 上下条）· {} 回主机列表 · F1 帮助",
         binds.display(Action::Browser),
         binds.display(Action::Passthrough),
         binds.display(Action::CloseTab),
@@ -1833,7 +1833,7 @@ fn draw_help(f: &mut Frame, area: Rect, app: &App) {
         (t("主机密钥与记录"), std::borrow::Cow::Borrowed(t("h 打开已知主机密钥：ells 自己记的（~/.ells/known_hosts）可以删，删掉下次连这台会重新问一次指纹；~/.ssh/known_hosts 只显示、永不改动。l 打开操作记录：连接/断开、密钥被信任或变更、传输、隧道、保险库保存、改主密码都写进 ~/.ells/audit.log（北京时间、只追加、超过 1 MiB 自动转存，记录里不会出现任何密码或私钥）。"))),
         (t("会话记录"), std::borrow::Cow::Borrowed(t("v 打开会话记录：每连上一台机器把终端原始输出另存一份 ~/.ells/logs/<别名>-<时间>.log（原样存 ANSI，退回去用 less -R 也能看颜色；界面里查看时已去掉控制序列）。单份 8 MiB 封顶、只留最近 30 天，列表页 d 删单份。开关在「设置 → 会话记录」，关掉之后新连接不再落盘；这份文件里是你在远端敲过的命令和远端打印的一切，别人拿到本机就能读到，介意就关掉。"))),
         (t("主机指标"), std::borrow::Cow::Borrowed(t("会话页最底下那一行是远端主机的 CPU / 内存 / 磁盘：磁盘取用得最满的那个真实挂载点的容量使用率，数字直接照抄 df 的 Capacity 列（自己算会因为 ext4 预留块和 df 差几个点），旁边写上是哪个挂载点、已用/总量。三格里只放标签、条和百分比，两句补充的话一律排在整行末尾，摆得下才写 —— 挂在某一格后面会把那一格撑得比旁边的宽。采集用的就是那条已经认证好的连接：先在这条连接已有的 SFTP 会话上读 /proc/stat、/proc/meminfo、/proc/loadavg、/proc/mounts，磁盘用 statvfs@openssh.com 问本地盘（网络盘一律不问：一次卡死的 statvfs 会把整条 SFTP 会话连文件传输一起拖住）；没有 SFTP、服务器不支持那个扩展或读不到东西时才回落一条一次性 exec（df -Pk），而且只填还空着的那几格。不另开连接、不碰你正在敲的那个 PTY、也不在远端留任何进程。连上立刻跑第一轮，内存、磁盘、负载当场有数；节奏是分开的：/proc 那三样 5 秒一轮，磁盘那一格 5 秒也跟着换数，但每轮只对「当前最满那块」问一次 statvfs（挂载点表缓存在这条连接上，不然每 5 秒都要重读一遍 /proc/mounts 再逐块问）；每 60 秒才重做一次普查 —— 重读挂载点、逐块问一遍、重新决定哪块最满（问盘最贵，而挂载点集合一分钟里几乎不动）。服务器没有 statvfs 扩展时跟单轮一个请求都不发，那一格沿用上次的数，只在 60 秒的普查点补一条 df —— 绝不让 df 变成每 5 秒一次。没在看的那些标签降到 60 秒一轮，切回去当场重采一轮。CPU 必须两次快照做差才是瞬时值，所以那一格比别的晚两步 —— 基线拿到后两秒就接力，进去约两秒见到第一个数，之后跟着 5 秒一轮；没有 /proc 的机器（FreeBSD、精简容器）一直是 —，磁盘照常。采不到就画 —，绝不画 0%；连续三轮什么都拿不到就判定这台不支持，停掉轮询、把这一行还给终端。通道级失败（超时、开不了通道）不算这台采不到，只是把节奏退到 5 → 10 → 30 → 60 秒，任意一轮拿到数就自动回到 5 秒。开关在「设置 → 主机指标」。"))),
-        (t("导入与导出"), std::borrow::Cow::Borrowed(t("i 从 ~/.ssh/config 导入：只新增库里没有的别名，已经存过的主机一个字都不覆盖（密码认证的那几台导入后要在「编辑」里补密码）。x 将保险库写成一段 ssh_config，落点固定在 ~/.ells/ssh_config.export：只写别名 / 主机 / 端口 / 用户 / IdentityFile / ProxyJump / 转发，密码和主密码永不进这份文件；~/.ssh/config 本体 ells 从不动笔，要用就自己把那几行粘过去。命令行走 ells export（打到标准输出）或 ells export --out 路径。"))),
+        (t("导入与导出"), std::borrow::Cow::Borrowed(t("i 从 ~/.ssh/config 导入：只新增库里没有的别名，已经存过的主机一个字都不覆盖（密码认证的那几台导入后密码为空，第一次连接时会弹框问一次）。x 将保险库写成一段 ssh_config，落点固定在 ~/.ells/ssh_config.export：只写别名 / 主机 / 端口 / 用户 / IdentityFile / ProxyJump / 转发，密码和主密码永不进这份文件；~/.ssh/config 本体 ells 从不动笔，要用就自己把那几行粘过去。命令行走 ells export（打到标准输出）或 ells export --out 路径。"))),
         (t("多标签会话"), std::borrow::Cow::Owned(tab_body)),
         (t("会话终端"), std::borrow::Cow::Owned(term_body)),
         (t("改键"), std::borrow::Cow::Owned(tf!(
@@ -1842,7 +1842,7 @@ fn draw_help(f: &mut Frame, area: Rect, app: &App) {
         ))),
         (t("外观主题"), std::borrow::Cow::Borrowed(t("设置页「界面主题」按 Enter 或 ←→ 循环四套：跟随终端（一处底色都不画，全用终端自己的主题，mac 终端/iTerm2/WezTerm/Windows Terminal 都合适，**四个平台默认都是它**）· 深色（画死黑底灰条，终端配色自己拿不准时的保底）· 高对比（去掉灰色小字，靠粗体与反显分层）· 浅色底（白底终端用深字）。切换即时预览，【保 存】才写入 settings.ini 的 theme=，【取消】还原。"))),
         (t("文件浏览器"), std::borrow::Cow::Borrowed(t("↑↓/滚轮 选择 · Enter 进入目录或下载 · u 上传文件 · U 上传整个目录 · d 下载 · e 编辑（按「vi 打开方式」用内置面板或本地程序；取回到临时文件，保存后自动回传；取回时远端被人改过会先问要不要覆盖）· m 新建目录 · n 重命名 · c 改权限（八进制 600/0644，只改权限位，不动属主和时间）· D 删除（递归，先确认）· Ctrl-C 取消全部在途传输 · r 刷新 · Backspace 上级 · Esc 返回终端。会话终端里直接敲 vi / vim / nvim 文件名也走同一套：「设置 → vi 打开方式」默认在 ells 内置面板里改（行号 + 语法高亮；打开即 INSERT 直接打字，Esc 回 NORMAL，滚轮一格三行、左键拖选、Ctrl-C 复制选区、Ctrl-A 全选、Ctrl-Z/Y 撤销重做，Ctrl-S 或 :w 保存并回传、Ctrl-Q 或 :wq/:q 退出、:q! 放弃改动（macOS：终端支持并转发 Cmd 时 ⌘S/⌘Q 同效，如 iTerm2 3.5+/kitty/Ghostty，WezTerm 需开 enable_kitty_keyboard；Terminal.app 不转发 Cmd，Cmd-Q 也可能先被终端自己的「退出」截走——这两种情况用 Ctrl）），也可切「本地程序」用系统编辑器或「原生」交回远端 vi。文件名里的 Tab 由 ells 直接向远端目录补全，补完的行仍归内置面板；只拦简单命令（选项 + 单个文件名），带管道、通配符、sudo 或动过光标/翻过历史的行照旧交给远端，状态行会写明这次为什么没接管"))),
-        (t("主机表单"), std::borrow::Cow::Borrowed(t("Tab/↓ 下一个字段 · ↑ 上一个 · ←→ 切换认证方式 · Ctrl-F 选私钥 · Ctrl-J 选跳板机 · Ctrl-C 清空当前字段 · 光标在「密码/私钥口令」上按 Ctrl-R 让它显形（再按一次遮回去）· Enter 在\"私钥路径/跳板机\"上直接打开选择器，保存要点【保 存】或聚焦后回车。带 ＊ 的别名、主机、用户是必填项，提交失败时只点缺的那几项的名。「分组」只影响列表归类与排序，光标停在这一栏时下面会列出已有分组和各自台数，敲同名即归入、敲新名即新建（末尾空格不算新分组）；「标签」用逗号分隔、过滤时按 #标签 命中；「转发」写 ssh 风格的 -L/-D 规则（见【端口转发】），想一列一列对着填就在列表页按 p（或隧道面板里按 Enter）进表格编辑器，本地端口那一格留空就是交给系统分配；这三栏留空即无。编辑已有主机不会丢掉它的收藏、备注和最近连接时间；按 a 新增时会把列表里选中的那台的用户/端口/认证方式/私钥路径/跳板/分组/标签/转发带过来，但别名、主机名和密码/口令一律留空 —— 身份和凭据要自己填"))),
+        (t("主机表单"), std::borrow::Cow::Borrowed(t("Tab/↓ 下一个字段 · ↑ 上一个 · ←→ 切换认证方式 · Ctrl-F 选私钥 · Ctrl-J 选跳板机 · Ctrl-C 清空当前字段 · 光标在「密码/私钥口令」上按 Ctrl-R 让它显形（再按一次遮回去）· Enter 在\"私钥路径/跳板机\"上直接打开选择器，保存要点【保 存】或聚焦后回车。带 ＊ 的别名、主机、用户是必填项，提交失败时只点缺的那几项的名；密码认证的「密码」可留空，真正连接时再弹框问一次（只用于那次连接，不写进保险库）。「分组」只影响列表归类与排序，光标停在这一栏时下面会列出已有分组和各自台数，敲同名即归入、敲新名即新建（末尾空格不算新分组）；「标签」用逗号分隔、过滤时按 #标签 命中；「转发」写 ssh 风格的 -L/-D 规则（见【端口转发】），想一列一列对着填就在列表页按 p（或隧道面板里按 Enter）进表格编辑器，本地端口那一格留空就是交给系统分配；这三栏留空即无。编辑已有主机不会丢掉它的收藏、备注和最近连接时间；按 a 新增时会把列表里选中的那台的用户/端口/认证方式/私钥路径/跳板/分组/标签/转发带过来，但别名、主机名和密码/口令一律留空 —— 身份和凭据要自己填"))),
         (t("解锁保险库"), std::borrow::Cow::Borrowed(t("输入主密码后回车；首次使用会要求输入两遍（第 1 步定、第 2 步照抄一遍）。Tab 切换明文回显，确认自己没敲错再回车；回车后输入框下面亮起一条进度带，它按本机这一趟 argon2id 的真实耗时走（第一次没有实测值就按 1 秒估，最多先走到九成五，算完才收口），右边写清已用几秒。主密码不可找回，忘记只能删除 ~/.ells/vault.bin 重来。"))),
         (t("确认弹窗"), std::borrow::Cow::Borrowed(t("←→/Tab 切换选项 · Enter 确认 · Esc 取消。传输冲突默认停在\"改名保留双方\"；主机密钥变更默认停在\"拒绝\"。"))),
         (t("命令行"), std::borrow::Cow::Borrowed(t("ells 打开列表；ells <别名> 直连；ells --dev 读 ~/.ells/hosts.dev.toml；ells -y 首次主机密钥自动接受（密钥变更仍然拒绝）。配置在 ~/.ells/。"))),
@@ -1940,7 +1940,12 @@ fn draw_prompt(f: &mut Frame, prompt: &Prompt) {
     let room = inner_w
         .saturating_sub(prefix.chars().count() as u16 + 2)
         .max(1) as usize;
-    let mut tail: Vec<char> = prompt.buffer.chars().rev().take(room).collect();
+    let source = if prompt.secret {
+        "•".repeat(prompt.buffer.chars().count())
+    } else {
+        prompt.buffer.clone()
+    };
+    let mut tail: Vec<char> = source.chars().rev().take(room).collect();
     tail.reverse();
     let shown: String = tail.into_iter().collect();
     let text = Line::from(vec![
@@ -2259,7 +2264,7 @@ fn draw_form(f: &mut Frame, app: &mut App) {
                 Style::default().fg(theme::dim()),
             )),
             Line::from(Span::styled(
-                t(" ＊ 为必填 · 鼠标点击定位 · 按钮 Enter/点击 保存 · 私钥口令仅加密私钥才填"),
+                t(" ＊ 为必填 · 鼠标点击定位 · 按钮 Enter/点击 保存 · 密码可留空（连接时再问）· 私钥口令仅加密私钥才填"),
                 Style::default().fg(theme::dim()),
             )),
         ]),
@@ -2552,7 +2557,7 @@ fn draw_session(f: &mut Frame, app: &mut App) {
         f.render_widget(Paragraph::new(line), note_row);
     } else {
         let line = Line::from(Span::styled(
-            t(" 点击上方按钮或输入 sz/rz 传输文件 · 滚轮回看输出 · 拖选复制"),
+            t(" 点击上方按钮或输入 sz/rz 传输文件 · 滚轮回看输出 · 拖选松手即复制"),
             Style::default().fg(theme::dim()).bg(theme::bg()),
         ));
         f.render_widget(Paragraph::new(line), note_row);
@@ -3406,7 +3411,7 @@ fn proc_popup_lines(popup: &ProcPopup) -> Vec<Line<'static>> {
             Style::default().fg(theme::dim()).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            pad_display(t("进程"), 30),
+            pad_display(t("进程"), 34),
             Style::default().fg(theme::dim()).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
@@ -3427,7 +3432,7 @@ fn proc_popup_lines(popup: &ProcPopup) -> Vec<Line<'static>> {
                 Style::default().fg(theme::muted()),
             ),
             Span::styled(
-                pad_display(&clip_display(&inline(&p.name), 28), 30),
+                pad_display(&clip_display(&inline(&p.name), 32), 34),
                 Style::default().fg(theme::text()),
             ),
             Span::styled(

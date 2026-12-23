@@ -1,6 +1,6 @@
 use std::io::Write;
 
-use crossterm::event::{KeyEvent, KeyEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ells_core::ssh::RemoteSession;
 use ells_term::vt100::{MouseProtocolEncoding, MouseProtocolMode};
 use ells_term::{key_to_bytes, mouse_to_bytes, Emulator, MouseAction, MouseButton};
@@ -158,6 +158,74 @@ impl SessionState {
     pub fn screen_input_line(&self) -> Option<String> {
         let anchor = self.prompt_anchor.as_ref()?;
         input_after_anchor(self.emu.screen(), anchor, self.emu.size().1)
+    }
+
+    /// 锚点还对不对得上光标所在行：提示符原文没被换掉就继续用。
+    fn prompt_anchor_valid(&self) -> bool {
+        let Some((start, prefix)) = self.prompt_anchor.as_ref() else {
+            return false;
+        };
+        let screen = self.emu.screen();
+        let (row, _) = screen.cursor_position();
+        screen_text(screen, row, 0, *start) == *prefix
+    }
+
+    /// 在把按键 / 粘贴交给远端之前同步提示符锚点：还有效就留着；失效或没有时，
+    /// 只有光标停在行尾（右侧全是空白）才把左侧整段原文记成提示符。
+    /// 回车、Ctrl-C、cd 换了 PS1 之后，新提示符就是这样重新挂上的。
+    pub fn refresh_prompt_anchor(&mut self) {
+        if self.mode != TermMode::Embedded || self.emu.alternate_screen() {
+            return;
+        }
+        if self.prompt_anchor_valid() {
+            return;
+        }
+        let screen = self.emu.screen();
+        let (row, col) = screen.cursor_position();
+        let (_rows, cols) = self.emu.size();
+        let tail_blank = (col..cols).all(|c| {
+            screen.cell(row, c).is_none_or(|cell| {
+                if cell.is_wide_continuation() {
+                    true
+                } else {
+                    let t = cell.contents();
+                    t.is_empty() || t == " "
+                }
+            })
+        });
+        if tail_blank {
+            self.prompt_anchor = Some((col, screen_text(screen, row, 0, col)));
+        }
+    }
+
+    /// 原地单击落在当前命令行上时，光标要从当前位置移到点击位置需要的方向键步数：
+    /// 正数向右、负数向左、0 原地。None = 不该动光标（全屏程序、回看历史、
+    /// 点的不是光标所在行、没有可信的提示符锚点、或者点在终端区外）。
+    pub fn click_cursor_delta(&self, area: Rect, col: u16, row: u16) -> Option<i32> {
+        if self.mode != TermMode::Embedded
+            || self.scroll > 0
+            || self.emu.scrollback_offset() > 0
+            || self.emu.alternate_screen()
+        {
+            return None;
+        }
+        let anchor = self.prompt_anchor.as_ref()?;
+        click_delta_at(self.emu.screen(), anchor, self.emu.size().1, area, col, row)
+    }
+
+    /// 往远端发送 `steps` 次左/右方向键（编码跟随远端的 DECCKM 状态）。
+    pub fn move_cursor_horizontal(&mut self, steps: i32) {
+        if steps == 0 {
+            return;
+        }
+        let key = if steps < 0 { KeyCode::Left } else { KeyCode::Right };
+        let app_cursor = self.emu.application_cursor();
+        let Some(bytes) = key_to_bytes(&KeyEvent::new(key, KeyModifiers::NONE), app_cursor) else {
+            return;
+        };
+        for _ in 0..steps.unsigned_abs() {
+            self.feed_input(bytes.clone());
+        }
     }
 
     fn feed_input(&mut self, bytes: Vec<u8>) {
@@ -735,11 +803,57 @@ fn input_after_anchor(
     (!line.is_empty()).then_some(line)
 }
 
+/// 单击定位：`anchor` 是提示符锚点，`area` 是内嵌终端在界面上的矩形。
+/// 只有点在光标所在行才算；点在提示符左侧/提示符上 → 行首，超过行尾 → 行尾，
+/// 点在字符上 → 该字符之前（宽字符按显示列，落在它的右半格算到它后面）。
+fn click_delta_at(
+    screen: &ells_term::vt100::Screen,
+    (start, prefix): &(u16, String),
+    cols: u16,
+    area: Rect,
+    col: u16,
+    row: u16,
+) -> Option<i32> {
+    if prefix.is_empty() || area.width == 0 || area.height == 0 {
+        return None;
+    }
+    if col < area.x
+        || col - area.x >= area.width.min(cols)
+        || row < area.y
+        || row - area.y >= area.height
+    {
+        return None;
+    }
+    let click_row = row - area.y;
+    let click_col = col - area.x;
+    let (cur_row, cur_col) = screen.cursor_position();
+    if click_row != cur_row {
+        return None;
+    }
+    if screen_text(screen, cur_row, 0, *start) != *prefix {
+        return None;
+    }
+    let mut line = screen_text(screen, cur_row, *start, cols);
+    line.truncate(line.trim_end().len());
+    let mut starts: Vec<u16> = Vec::new();
+    let mut x = 0u16;
+    for c in line.chars() {
+        starts.push(x);
+        x += if crate::ui::is_wide(c) { 2 } else { 1 };
+    }
+    // 点在提示符上/左侧时 rel=0（行首）；超过行尾时所有字符起点都 < rel（行尾）
+    let rel = click_col.saturating_sub(*start);
+    let target = starts.iter().filter(|&&s| s < rel).count() as i32;
+    let cur_rel = cur_col.saturating_sub(*start);
+    let current = starts.iter().filter(|&&s| s < cur_rel).count() as i32;
+    Some(target - current)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        input_after_anchor, prompt_anchor, reading_order, selection_covers, slice_columns,
-        view_line, word_columns, word_selection,
+        click_delta_at, input_after_anchor, prompt_anchor, reading_order, selection_covers,
+        slice_columns, view_line, word_columns, word_selection,
     };
     use ells_term::vt100::Parser;
     use ratatui::layout::Rect;
@@ -748,6 +862,63 @@ mod tests {
         let mut p = Parser::new(10, 60, 0);
         p.process(bytes);
         p
+    }
+
+    /// 单击命令行：点在提示符/左侧 → 行首，点中间字符 → 到该字符前，超过行尾 → 行尾。
+    #[test]
+    fn clicking_on_the_command_line_reports_the_cursor_delta() {
+        let p = parser(b"[root@host ~]# ls -la");
+        let anchor = prompt_anchor(p.screen(), "ls -la").expect("锚点");
+        assert_eq!(anchor.0, 15);
+        let area = Rect::new(2, 3, 60, 10);
+        // 光标在行尾（列 21 = 命令 6 个字符之后）
+        assert_eq!(click_delta_at(p.screen(), &anchor, 60, area, area.x + 15, area.y), Some(-6), "点提示符末尾 → 行首");
+        assert_eq!(click_delta_at(p.screen(), &anchor, 60, area, area.x + 2, area.y), Some(-6), "点提示符左侧 → 行首");
+        assert_eq!(click_delta_at(p.screen(), &anchor, 60, area, area.x + 16, area.y), Some(-5), "点在 's' 上 → 到它前面");
+        assert_eq!(click_delta_at(p.screen(), &anchor, 60, area, area.x + 18, area.y), Some(-3), "点在空格上 → 到空格前");
+        assert_eq!(click_delta_at(p.screen(), &anchor, 60, area, area.x + 20, area.y), Some(-1), "点在最后一个 'a' 上");
+        assert_eq!(click_delta_at(p.screen(), &anchor, 60, area, area.x + 21, area.y), Some(0), "点行尾空白 → 原地");
+        assert_eq!(click_delta_at(p.screen(), &anchor, 60, area, area.x + 55, area.y), Some(0), "超过行尾 → 最后还是行尾");
+        // 不在光标行、超出终端区：不动光标
+        assert_eq!(click_delta_at(p.screen(), &anchor, 60, area, area.x + 20, area.y + 1), None);
+        assert_eq!(click_delta_at(p.screen(), &anchor, 60, area, area.x - 1, area.y), None);
+    }
+
+    /// 光标已经停在行中间时，点右边/左边都给相对步数（正数向右）。
+    #[test]
+    fn clicking_after_moving_the_cursor_returns_a_signed_delta() {
+        let mut p = parser(b"[root@host ~]# ls -la");
+        let anchor = prompt_anchor(p.screen(), "ls -la").unwrap();
+        p.process(b"\x1b[3D"); // 光标移到 "ls -la" 的 '-la' 之前（rel 3）
+        let area = Rect::new(0, 0, 60, 10);
+        assert_eq!(click_delta_at(p.screen(), &anchor, 60, area, 15 + 5, 0), Some(2), "点行尾前一个位置 → 向右 2 步");
+        assert_eq!(click_delta_at(p.screen(), &anchor, 60, area, 15 + 1, 0), Some(-2), "点左边 → 向左 2 步");
+        assert_eq!(click_delta_at(p.screen(), &anchor, 60, area, 15 + 3, 0), Some(0));
+    }
+
+    /// 宽字符按显示列：点汉字左半格算它前面，右半格算它后面。
+    #[test]
+    fn clicking_wide_characters_snaps_to_display_boundaries() {
+        let p = parser("[root@host ~]# echo 中文".as_bytes());
+        let anchor = prompt_anchor(p.screen(), "echo 中文").unwrap();
+        let area = Rect::new(0, 0, 60, 10);
+        // 命令 7 个字符（e c h o ␣ 中 文），光标在行尾
+        assert_eq!(click_delta_at(p.screen(), &anchor, 60, area, 15 + 5, 0), Some(-2), "点「中」左半格 → 「中」前面");
+        assert_eq!(click_delta_at(p.screen(), &anchor, 60, area, 15 + 6, 0), Some(-1), "点「中」右半格 → 「中」后面");
+        assert_eq!(click_delta_at(p.screen(), &anchor, 60, area, 15 + 7, 0), Some(-1), "点「文」左半格 → 「文」前面");
+        assert_eq!(click_delta_at(p.screen(), &anchor, 60, area, 15 + 8, 0), Some(0), "点「文」右半格 → 行尾");
+    }
+
+    /// 提示符原文被换掉（换了目录）、或者没有可信提示符（空前缀）：不猜，返回 None。
+    #[test]
+    fn a_changed_prompt_or_empty_anchor_refuses_to_guess() {
+        let mut p = parser(b"[root@host ~]# ls");
+        let anchor = prompt_anchor(p.screen(), "ls").unwrap();
+        p.process(b"\r\x1b[2K\x1b[1;32m[root@host tmp]# \x1b[0mls -la");
+        let area = Rect::new(0, 0, 60, 10);
+        assert_eq!(click_delta_at(p.screen(), &anchor, 60, area, 16, 0), None, "提示符原文不同");
+        let empty_anchor = (15, String::new());
+        assert_eq!(click_delta_at(p.screen(), &empty_anchor, 60, area, 16, 0), None, "空前缀不当提示符");
     }
 
     /// 核心场景：↑ 回忆历史后本地镜像不可信，回车要靠屏幕上这一行把命令捞回来。

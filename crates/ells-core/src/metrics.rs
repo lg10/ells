@@ -18,12 +18,23 @@ pub const PROBE_COMMAND: &str = "echo ellsm1; sed -n '1p' /proc/stat 2>/dev/null
 grep -E '^Mem(Total|Available|Free|Buffers|Cached|SReclaimable):' /proc/meminfo 2>/dev/null; \
 cat /proc/loadavg 2>/dev/null; df -Pk 2>/dev/null";
 
-/// 进程排行要靠一次 exec 跑 `ps`：这不是主机概况，只在用户点开弹窗时才问。
+/// 进程排行要 `ps`：只靠一次 exec，但不同机器的 `ps` 能给的列和写法差得很远。
 ///
-/// 三档命令覆盖 GNU（`-eo`）、BSD/macOS 与 BusyBox（`-axo`），最后才退到人人
-/// 都有的 `ps aux`。`pid=` 这种空表头写法让解析不用跟着列宽变。
-pub const PROCESS_COMMAND: &str = "ps -eo pid=,comm=,%cpu=,%mem= 2>/dev/null \
-|| ps -axo pid=,comm=,%cpu=,%mem= 2>/dev/null || ps aux 2>/dev/null";
+/// 这里按"信息量从多到少"给出候选命令，调用方逐条在远端试，**解析出非空列表才算成功**。
+/// 不能像以前那样用 shell 的 `||` 串成一条：BusyBox 的 `ps` 遇到 `-eo pid=,args=…`
+/// 会以退出码 0 吐出只有 PID 的残行（表头还变成 `,args=…`），`||` 因此永远不会回退；
+/// 小数逗号（`12,5`）又会让整行百分比解析失败，于是明明 `ps` 能用却报"没有返回进程列表"。
+///
+/// - GNU：`pid,%cpu,%mem,args` 把 `args` 放最后，procps 才不会按 80 列把它截断
+/// - BSD/macOS：`-axww` 同样是为了不截断完整命令行
+/// - BusyBox：不认 `%cpu/%mem`，退回 `pid,args` 再由 `sed` 补两列 0（列表仍能显示，百分比只能是 0）
+/// - 最后才是 `ps auxww`，兼容只认这种写法的老系统
+pub const PROCESS_COMMANDS: &[&str] = &[
+    "env LC_ALL=C ps -eo pid=,%cpu=,%mem=,args= 2>/dev/null",
+    "env LC_ALL=C ps -axww -o pid=,%cpu=,%mem=,args= 2>/dev/null",
+    "env LC_ALL=C ps -o pid,args 2>/dev/null | sed '1d;s/$/ 0.0 0.0/'",
+    "env LC_ALL=C ps auxww 2>/dev/null",
+];
 
 /// 进程排行弹窗最多显示几行：一屏放得下的量，再多也只是把下面的看不见。
 pub const MAX_PROCESS_ROWS: usize = 15;
@@ -237,8 +248,9 @@ impl LoadSample {
 
 /// `ps` 输出 → 按占用降序的进程表。
 ///
-/// 认两种形状：我们自己点名的无表头格式（`PID COMM [%CPU] [%MEM]`，命令名里
-/// 允许有空格，所以百分比从右边认）和人人都会的 `ps aux`。表头、欢迎语、以及
+/// 认三种形状：我们点名的 `PID [%CPU] [%MEM] COMMAND`（`ps args` 把命令放最后，
+/// 百分比靠前）、别的候选或旧版本给的 `PID COMMAND [%CPU] [%MEM]`（命令里允许
+/// 有空格，所以百分比从右边认），以及人人都会的 `ps aux`。表头、欢迎语、以及
 /// 任何数字对不上的行都丢掉 —— 排行错一位比空着更误导。
 pub fn parse_processes(text: &str, sort: ProcSort, limit: usize) -> Vec<ProcSample> {
     let mut out: Vec<ProcSample> = Vec::new();
@@ -263,7 +275,8 @@ pub fn parse_processes(text: &str, sort: ProcSort, limit: usize) -> Vec<ProcSamp
     out
 }
 
-/// 一行 `ps`：先按 `ps aux` 认（列数更多、有 USER），再按无表头的四列认。
+/// 一行 `ps`：先按 `ps aux` 认（列数更多、有 USER），再按 `PID CPU MEM COMMAND`
+///（`args` 放最后才不被截断），最后按无表头的四列 `PID COMMAND CPU MEM` 认。
 fn parse_process_line(line: &str) -> Option<ProcSample> {
     let line = line.trim();
     if line.is_empty() {
@@ -274,18 +287,31 @@ fn parse_process_line(line: &str) -> Option<ProcSample> {
     // 表头首列是 USER，真正的进程名在最后一列之后，可以带空格。
     if cols.len() >= 11
         && cols[0] != "USER"
-        && let (Ok(pid), Ok(cpu), Ok(mem)) = (
-            cols[1].parse::<u32>(),
-            cols[2].parse::<f32>(),
-            cols[3].parse::<f32>(),
-        )
+        && let Ok(pid) = cols[1].parse::<u32>()
+        && let (Some(cpu), Some(mem)) = (parse_percent(cols[2]), parse_percent(cols[3]))
         && pid > 0
-        && valid_percent(cpu)
-        && valid_percent(mem)
     {
-        return Some(ProcSample { pid, name: cols[10..].join(" "), cpu, mem });
+        return Some(ProcSample {
+            pid,
+            name: readable_process_name(&cols[10..].join(" ")),
+            cpu,
+            mem,
+        });
     }
-    // 无表头四列：PID COMM %CPU %MEM。comm 理论上可能有空格，从右边切。
+    // ps -eo pid=,%cpu=,%mem=,args=：PID CPU MEM COMMAND（顺序与旧格式相反）。
+    if cols.len() >= 4
+        && let Ok(pid) = cols[0].parse::<u32>()
+        && pid > 0
+        && let (Some(cpu), Some(mem)) = (parse_percent(cols[1]), parse_percent(cols[2]))
+    {
+        return Some(ProcSample {
+            pid,
+            name: readable_process_name(&cols[3..].join(" ")),
+            cpu,
+            mem,
+        });
+    }
+    // 无表头四列：PID COMMAND %CPU %MEM。命令名可能有空格，从右边切。
     if cols.len() < 4 {
         return None;
     }
@@ -293,16 +319,224 @@ fn parse_process_line(line: &str) -> Option<ProcSample> {
     if pid == 0 {
         return None;
     }
-    let cpu = cols[cols.len() - 2].parse::<f32>().ok()?;
-    let mem = cols[cols.len() - 1].parse::<f32>().ok()?;
-    if !valid_percent(cpu) || !valid_percent(mem) {
-        return None;
-    }
-    Some(ProcSample { pid, name: cols[1..cols.len() - 2].join(" "), cpu, mem })
+    let cpu = parse_percent(cols[cols.len() - 2])?;
+    let mem = parse_percent(cols[cols.len() - 1])?;
+    Some(ProcSample {
+        pid,
+        name: readable_process_name(&cols[1..cols.len() - 2].join(" ")),
+        cpu,
+        mem,
+    })
+}
+
+fn parse_percent(s: &str) -> Option<f32> {
+    let v = s
+        .parse::<f32>()
+        .ok()
+        .or_else(|| s.replace(',', ".").parse::<f32>().ok())?;
+    valid_percent(v).then_some(v)
 }
 
 fn valid_percent(v: f32) -> bool {
     v.is_finite() && v >= 0.0
+}
+
+/// 把 `ps` 的命令列收成一眼能认出"是哪个服务"的名字。
+///
+/// 只改写认得的运行时/解释器（`java`、`node`、`python` 等）：从完整命令行里挑出
+/// jar / 脚本 / 主类 / `-m` 模块，不然排行里满屏只有 `java`、`node`。其它进程
+///（`sshd`、`postgres: writer`、`/sbin/init`）保持原样，既不丢信息也不改名。
+fn readable_process_name(raw: &str) -> String {
+    let raw = raw.trim();
+    // BusyBox 的 args 列在 comm 被截断时会写成 `{comm} argv...`，花括号那段是噪声。
+    let trimmed = if raw.starts_with('{')
+        && let Some((_, tail)) = raw.split_once("} ")
+    {
+        tail.trim()
+    } else {
+        raw
+    };
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.len() < 2 || tokens[0].ends_with(':') {
+        return trimmed.to_string();
+    }
+    let base = tokens[0].rsplit('/').next().unwrap_or(tokens[0]);
+    if base.is_empty() {
+        return trimmed.to_string();
+    }
+    let args = &tokens[1..];
+    let display = match base {
+        "java" => Some(java_display(base, args)),
+        "node" | "nodejs" => Some(node_display(base, args)),
+        "ruby" => Some(script_display(
+            base,
+            args,
+            &["-r", "-I", "-E", "--require", "--encoding"],
+            &["-e"],
+        )),
+        "perl" => Some(script_display(base, args, &["-I", "-M", "-m", "-x"], &["-e", "-E"])),
+        "php" => Some(script_display(base, args, &["-d", "-c", "-z"], &["-r"])),
+        "dotnet" => Some(script_display(base, args, &["--project"], &[])),
+        "sh" | "bash" | "dash" | "ash" | "zsh" | "ksh" => {
+            Some(script_display(base, args, &[], &["-c"]))
+        }
+        _ if base.starts_with("python") || base.starts_with("pypy") => {
+            Some(python_display(base, args))
+        }
+        _ => None,
+    };
+    display.unwrap_or_else(|| base.to_string())
+}
+
+/// 路径只留能认人的那一两段：`/opt/order-service/app.jar` → `order-service/app.jar`，
+/// `/usr/local/bin/gunicorn` → `gunicorn`。
+fn compact_path(path: &str) -> String {
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    match parts.len() {
+        0 => path.to_string(),
+        1 => parts[0].to_string(),
+        n if matches!(
+            parts[n - 2],
+            "bin" | "sbin" | "usr" | "opt" | "var" | "home" | "srv" | "tmp" | "root" | "etc"
+        ) =>
+        {
+            parts[n - 1].to_string()
+        }
+        n => format!("{}/{}", parts[n - 2], parts[n - 1]),
+    }
+}
+
+fn java_display(base: &str, args: &[&str]) -> String {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if a == "-jar" {
+            if let Some(jar) = args.get(i + 1) {
+                return format!("{base} {}", compact_path(jar));
+            }
+        }
+        if a == "-m" || a == "--module" {
+            if let Some(module) = args.get(i + 1) {
+                return format!("{base} {module}");
+            }
+        }
+        if matches!(
+            a,
+            "-cp" | "-classpath"
+                | "--class-path"
+                | "--module-path"
+                | "-p"
+                | "--upgrade-module-path"
+                | "--add-modules"
+                | "--add-opens"
+                | "--add-exports"
+                | "--add-reads"
+                | "--patch-module"
+                | "--enable-native-access"
+        ) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return format!("{base} {a}");
+    }
+    base.to_string()
+}
+
+fn node_display(base: &str, args: &[&str]) -> String {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if matches!(a, "-e" | "--eval" | "-p" | "--print") {
+            return format!("{base} {a}");
+        }
+        if matches!(
+            a,
+            "-r" | "--require"
+                | "--loader"
+                | "--import"
+                | "--env-file"
+                | "--env-file-if-exists"
+                | "-C"
+                | "--conditions"
+                | "--inspect-port"
+                | "--title"
+                | "--input-type"
+                | "--experimental-loader"
+        ) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return format!("{base} {}", node_target(a));
+    }
+    base.to_string()
+}
+
+/// node 脚本藏在 `node_modules/<包>/...` 里时先报包名（`pm2/Node.js`），
+/// 普通路径留最后两段。
+fn node_target(script: &str) -> String {
+    if let Some(idx) = script.rfind("node_modules/") {
+        let rest = &script[idx + "node_modules/".len()..];
+        let pkg = rest.split('/').find(|s| !s.is_empty()).unwrap_or("");
+        let leaf = script.rsplit('/').find(|s| !s.is_empty()).unwrap_or(script);
+        if !pkg.is_empty() && pkg != leaf && !pkg.starts_with('.') {
+            return format!("{pkg}/{leaf}");
+        }
+        return leaf.to_string();
+    }
+    compact_path(script)
+}
+
+fn python_display(base: &str, args: &[&str]) -> String {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if a == "-m" {
+            if let Some(module) = args.get(i + 1) {
+                return format!("{base} -m {module}");
+            }
+        }
+        if a == "-c" {
+            return format!("{base} -c");
+        }
+        if matches!(a, "-W" | "-X" | "-Q" | "--check-hash-based-pycs") {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return format!("{base} {}", compact_path(a));
+    }
+    base.to_string()
+}
+
+fn script_display(base: &str, args: &[&str], value_opts: &[&str], inline: &[&str]) -> String {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if inline.contains(&a) {
+            return format!("{base} {a}");
+        }
+        if value_opts.contains(&a) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return format!("{base} {}", compact_path(a));
+    }
+    base.to_string()
 }
 
 /// 两条采集路径共用的整理：丢掉常年 100% 的只读盘和伪文件系统，把同一设备的
@@ -1381,5 +1615,93 @@ mod tests {
     fn cpu_above_one_hundred_is_kept() {
         let procs = parse_processes("9 hog 350.0 5.0\n", ProcSort::Cpu, 5);
         assert_eq!(procs[0].cpu, 350.0);
+    }
+
+    /// `ps -eo pid=,%cpu=,%mem=,args=` 把完整命令行放最后（procps 才不会截断），
+    /// java/node/python 这类进程要从命令行里认出具体跑的是哪个包。
+    #[test]
+    fn command_lines_are_ranked_and_runtime_names_say_what_is_running() {
+        let text = concat!(
+            "  101  8.0 1.5 /usr/bin/java -Xmx2g -cp /opt/lib/* com.acme.BillingServer --port 8080\n",
+            "  102 42.0 6.0 /usr/lib/jvm/java-17/bin/java -jar /opt/order-service/app.jar --spring.profiles.active=prod\n",
+            "  103 30.0 4.0 node --max-old-space-size=4096 /usr/lib/node_modules/pm2/lib/binaries/Node.js start\n",
+            "  104 20.0 2.0 /usr/bin/python3 -u -m uvicorn app.main:app --host 0.0.0.0\n",
+            "  105 10.0 1.0 /usr/bin/python3 /home/app/venv/bin/gunicorn -w 4\n",
+            "  106  1.0 0.5 /lib/systemd/systemd --switched-root --system\n",
+            "  107  0.5 0.2 sshd: root@pts/0\n",
+            "  108  3.0 0.4 node /var/www/shop/server.js\n",
+        );
+        let procs = parse_processes(text, ProcSort::Cpu, 20);
+        let name = |pid: u32| {
+            procs
+                .iter()
+                .find(|p| p.pid == pid)
+                .unwrap_or_else(|| panic!("缺少 PID {pid}：{procs:?}"))
+                .name
+                .as_str()
+        };
+        assert_eq!(name(101), "java com.acme.BillingServer");
+        assert_eq!(name(102), "java order-service/app.jar");
+        assert_eq!(name(103), "node pm2/Node.js");
+        assert_eq!(name(104), "python3 -m uvicorn");
+        assert_eq!(name(105), "python3 gunicorn");
+        assert_eq!(name(106), "systemd");
+        assert_eq!(name(107), "sshd: root@pts/0", "ssh 会话标题原样保留");
+        assert_eq!(name(108), "node shop/server.js");
+        assert_eq!(
+            procs.iter().map(|p| p.pid).take(3).collect::<Vec<_>>(),
+            vec![102, 103, 104],
+            "仍然按 CPU 降序"
+        );
+    }
+
+    /// 非 C locale 下 `ps` 会吐小数逗号（`12,5`）：以前整行被当成坏行丢掉，
+    /// 整台机器看起来就像"没有返回进程列表"。现在逗号小数照常认。
+    #[test]
+    fn comma_decimal_percentages_are_accepted() {
+        let text = concat!(
+            " 42 postgres 12,5 3,4\n",
+            " 7 55,0 2,5 /usr/bin/java -jar /srv/billing/service.jar\n",
+            " 9 node /srv/front/server.js 7,5 1,25\n",
+        );
+        let procs = parse_processes(text, ProcSort::Cpu, 10);
+        assert_eq!(procs.iter().map(|p| p.pid).collect::<Vec<_>>(), vec![7, 42, 9]);
+        assert!((procs[0].cpu - 55.0).abs() < f32::EPSILON);
+        assert!((procs[0].mem - 2.5).abs() < f32::EPSILON);
+        assert!((procs[1].cpu - 12.5).abs() < f32::EPSILON);
+        assert!((procs[1].mem - 3.4).abs() < f32::EPSILON);
+        assert_eq!(procs[0].name, "java billing/service.jar");
+        assert_eq!(procs[2].name, "node front/server.js");
+        assert!((procs[2].cpu - 7.5).abs() < f32::EPSILON);
+    }
+
+    /// BusyBox 没有 `%cpu/%mem`：退回 `pid,args` 后补两列 0 的输出也要能列出来，
+    /// 不能因为百分比列缺失就报"没有返回进程列表"。
+    #[test]
+    fn busybox_rows_without_percentages_still_list_processes() {
+        let text = concat!(
+            "    1 {init(Ubuntu-20.} /init 0.0 0.0\n",
+            "    5 {init} plan9 --control-socket 6 --log-truncate 0.0 0.0\n",
+            " 9768 ./buildserver --path /root/app 0.0 0.0\n",
+        );
+        let procs = parse_processes(text, ProcSort::Cpu, 10);
+        let names: Vec<&str> = procs.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["/init", "plan9", "buildserver"]);
+        assert!(procs.iter().all(|p| p.cpu == 0.0 && p.mem == 0.0));
+    }
+
+    /// 其它解释器/壳脚本也只改写认得的，不把 `/sbin/init` 这样的原样名改短。
+    #[test]
+    fn only_known_runtimes_get_their_command_line_shortened() {
+        assert_eq!(readable_process_name("java -jar /opt/app.jar"), "java app.jar");
+        assert_eq!(readable_process_name("python /opt/worker.py"), "python worker.py");
+        assert_eq!(readable_process_name("python3 -c print(1)"), "python3 -c");
+        assert_eq!(readable_process_name("bash /opt/app/run.sh"), "bash app/run.sh");
+        assert_eq!(readable_process_name("bash -c sleep 30"), "bash -c");
+        assert_eq!(readable_process_name("node -e console.log(1)"), "node -e");
+        assert_eq!(readable_process_name("perl /usr/local/bin/backup.pl"), "perl backup.pl");
+        assert_eq!(readable_process_name("/sbin/init"), "/sbin/init");
+        assert_eq!(readable_process_name("postgres: writer"), "postgres: writer");
+        assert_eq!(readable_process_name("nginx: worker process"), "nginx: worker process");
     }
 }

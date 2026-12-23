@@ -150,9 +150,53 @@ pub fn set_editor_cursor(on: bool) {
     let _ = out.flush();
 }
 
+/// 一次复制最终落到哪儿了。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardRoute {
+    /// 直接写进了本机系统剪贴板（macOS 的 pbcopy）。
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    System,
+    /// 交给终端模拟器的 OSC 52。
+    Osc52,
+}
+
+/// 把文本放进剪贴板。
+///
+/// macOS 上优先用 `pbcopy` 写系统剪贴板：原生 Terminal.app 不认 OSC 52，
+/// 只发转义序列等于没复制（Cmd+C 也不会被终端转发进来，只能靠拖选即复制）。
+/// `pbcopy` 起不来或失败再退回 OSC 52。其余平台仍走 OSC 52
+/// （Windows Terminal / iTerm2 / kitty 等终端原生支持，无需系统依赖）。
+pub fn copy_text(text: &str) -> ClipboardRoute {
+    #[cfg(target_os = "macos")]
+    if copy_pbcopy(text) {
+        return ClipboardRoute::System;
+    }
+    copy_osc52(text);
+    ClipboardRoute::Osc52
+}
+
+#[cfg(target_os = "macos")]
+fn copy_pbcopy(text: &str) -> bool {
+    use std::process::{Command, Stdio};
+    let Ok(mut child) = Command::new("/usr/bin/pbcopy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let written = child
+        .stdin
+        .take()
+        .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+    // 写失败也要 wait 收尸；子进程退出非 0 同样算没复制成（交给 OSC 52 兜底）。
+    written && child.wait().is_ok_and(|status| status.success())
+}
+
 /// 通过 OSC 52 转义序列把文本放进终端模拟器的剪贴板
 /// （Windows Terminal / iTerm2 / kitty 等原生支持，无需系统剪贴板依赖）。
-pub fn copy_osc52(text: &str) {
+fn copy_osc52(text: &str) {
     use base64::Engine as _;
     let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
     let mut out = stdout();
