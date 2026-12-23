@@ -293,7 +293,7 @@ One vault, two front ends: the TUI handles interaction and the headless CLI hand
 
 ## Status
 
-ells is at **0.3.2**. It is stable enough for daily use, but during 0.x the internals may still change — the `ELLSVAULT` v1 vault file format stays compatible.
+ells is at **0.3.5**. It is stable enough for daily use, but during 0.x the internals may still change — the `ELLSVAULT` v1 vault file format stays compatible.
 
 - Host management, vault, SFTP, ZMODEM interception, port forwarding, multi-session tabs, auto-reconnect, audit log and transcripts, and the headless CLI have landed.
 - The UI is bilingual: it follows the system language by default and can be pinned to Chinese or English in Settings.
@@ -312,7 +312,7 @@ Everything else — the headless CLI, local port forwarding with the tunnel mana
 Releases are cut by pushing a version tag; [`.github/workflows/release.yml`](.github/workflows/release.yml) cross-builds all three platforms (Linux x86_64, Windows x86_64, a universal macOS binary), produces `SHA256SUMS.txt`, and takes the release notes from the matching `CHANGELOG.md` section.
 
 1. Bump the workspace `version` in `Cargo.toml`, rename the "Unreleased" section in `CHANGELOG.md` to `[x.y.z] - date`, and commit;
-2. Tag and push: `git tag v0.3.3 && git push origin v0.3.3`.
+2. Tag and push: `git tag v0.3.5 && git push origin v0.3.5`.
 
 ## Contributing & security
 

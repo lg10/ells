@@ -9,6 +9,35 @@ English summary lives in each GitHub Release note; this file is the full history
 发版流程：把下面的 `[未发布 / Unreleased]` 小节改名为 `[x.y.z] - 日期`，再打 tag。
 CI 的 release 作业会按 tag 从本文件截取对应小节，作为 GitHub Release 说明。
 
+## [0.3.5] - 2026-12-23
+
+### 新增
+- **macOS 剪贴板智能兜底**：会话拖选、快捷键复制、内置编辑器与详情复制统一走 `term::copy_text`：
+  macOS 上优先写系统剪贴板（`pbcopy`，原生 Terminal.app 不认 OSC 52 也能复制），失败再回落
+  OSC 52；拖选松手即复制，终端支持 Kitty 扩展键时 `Cmd+C` / `Ctrl+Shift+C` 可再次复制选区
+  （无选区时照常发给远端）；状态行按实际去向显示「系统剪贴板」或「OSC 52 剪贴板」。
+- **主机表单密码可留空**：密码认证的「密码」不再是必填项，留空保存为无密码；首次连接前弹框问一次，
+  密码只留在内存里随本次连接走（不写进保险库，断开重连沿用）；导入的密码认证主机同样按此提示。
+- **会话终端单击定位光标**：内嵌模式下单击当前命令行，把光标移到点击位置——点提示符或左侧到行首，
+  点字符到该字符前（按显示列适配宽字符），超过行尾到行尾；全屏程序、回看历史、非光标行或提示符
+  已变化时不猜；回车 / Ctrl-C / 粘贴前会重新同步提示符锚点。
+
+### 修复
+- **macOS 首次文件选择窗口灰色不可选**：首次弹出 rz/sz 或上传/保存对话框前先正式拉起 AppKit
+  （Accessory 策略 + `finishLaunching`），并泵事件等待激活生效（直到 `isActive` 或超时）再
+  `runModal`，避免第一次面板是灰色、关掉重开才正常。
+- **macOS 弹框后系统误报「未响应」**：面板弹过一次后主线程空闲时也持续从事件队列取事件并
+  `sendEvent:` 派发，及时处理面板关闭后的 XPC 收尾和系统激活/AppleEvent，不再让系统等待应答。
+- **进程弹窗误报「这台机器没有返回进程列表（ps 可能被限制）」**：`ps` 改为逐条候选尝试
+  （`ps -eo pid=,%cpu=,%mem=,args=`、`ps -axww -o …`、`ps -o pid,args` 补两列 0、`ps auxww`），
+  以解析出非空列表为准；修复 BusyBox 对 `%cpu/%mem` 退出码 0 却输出残行、`args` 放在中间列
+  被 80 列截断、小数点逗号 locale 导致整行解析失败的问题；总耗时仍不超过 `PROC_TIMEOUT`
+  （BusyBox 只给 `pid,args` 时 CPU/内存显示 0.0）。
+- **进程弹窗只显示 java/node 等运行时名**：按完整命令行生成可读进程名——`java` 显示 `-jar`
+  包路径、`-m` 模块或主类，`node` 显示脚本路径（`node_modules` 下取 `包名/文件`），
+  `python` 显示 `-m` 模块或脚本，`ruby`/`perl`/`php`/`dotnet` 与 shell `-c` 显示脚本；
+  进程名列加宽到 32 显示列。
+
 ## [0.3.4] - 2026-12-22
 
 ### 新增

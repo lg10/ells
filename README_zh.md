@@ -289,7 +289,7 @@ tests/fake_sshd.py 无头 SSH+SFTP+ZMODEM 测试服务器
 
 ## 当前状态
 
-ells 目前是 **0.3.2**。日常使用足够稳定，但 0.x 阶段内部实现仍可能调整——保险库的 `ELLSVAULT` v1 文件格式保持兼容。
+ells 目前是 **0.3.5**。日常使用足够稳定，但 0.x 阶段内部实现仍可能调整——保险库的 `ELLSVAULT` v1 文件格式保持兼容。
 
 - 主机管理、保险库、SFTP、ZMODEM 拦截、端口转发、多标签、自动重连、审计与落盘、无头 CLI 已就绪。
 - 界面中英双语：默认跟随系统，也可以在设置里固定为中文或英文。
@@ -308,7 +308,7 @@ ells 目前是 **0.3.2**。日常使用足够稳定，但 0.x 阶段内部实现
 推送版本 tag 即可发版：[`.github/workflows/release.yml`](.github/workflows/release.yml) 会在三个平台上交叉构建（Linux x86_64、Windows x86_64、macOS 通用二进制），生成 `SHA256SUMS.txt`，并从 `CHANGELOG.md` 截取对应小节作为 Release 说明。
 
 1. 修改 `Cargo.toml` 里 workspace 的 `version`，把 `CHANGELOG.md` 的「未发布」小节改名为 `[x.y.z] - 日期`，提交；
-2. 打 tag 并推送：`git tag v0.3.3 && git push origin v0.3.3`。
+2. 打 tag 并推送：`git tag v0.3.5 && git push origin v0.3.5`。
 
 ## 参与贡献与安全
 

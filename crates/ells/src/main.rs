@@ -540,8 +540,8 @@ mod temp_cli_tests {
         assert!(!version_json_requested(["--version"]));
         assert!(!version_json_requested(["--version", "--json", "extra"]));
         assert_eq!(
-            version_probe_json("0.3.4"),
-            r#"{"version":"0.3.4","features":["temp","temp-auth-none","temp-auth-key","temp-auth-auto"]}"#
+            version_probe_json("0.3.5"),
+            r#"{"version":"0.3.5","features":["temp","temp-auth-none","temp-auth-key","temp-auth-auto"]}"#
         );
     }
 
